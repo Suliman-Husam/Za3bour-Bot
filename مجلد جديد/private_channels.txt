@@ -1,0 +1,25 @@
+# ============================================
+# PRIVATE / ADMIN CHANNEL SECURITY CONFIG
+# ============================================
+# هذا الملف يحدد القنوات الخاصة والإدارية التي يجب حمايتها من التسريب.
+# التنسيق:
+# [GUILD: GUILD_ID]
+# CHANNEL:
+# ID=CHANNEL_ID
+# TYPE=PRIVATE   # أو ADMIN أو MODERATION
+# LEVEL=STRICT   # أو NORMAL
+#
+# مثال:
+# [GUILD: 123456789012345678]
+# CHANNEL:
+# ID=987654321098765432
+# TYPE=ADMIN
+# LEVEL=STRICT
+# CHANNEL:
+# ID=111111111111111111
+# TYPE=MODERATION
+# LEVEL=NORMAL
+#
+# يمكن إضافة عدة قنوات لكل سيرفر.
+# عند التعديل، أعد تشغيل البوت أو استخدم الأمر /zaboor security-reload (إذا تم تفعيله).
+# ============================================
