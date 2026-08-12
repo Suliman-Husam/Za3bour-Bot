@@ -1,2 +1,7 @@
 .env
+user_profiles.json
+config.json
+private_channels.txt
+moderation_log.json
 __pycache__/
+*.pyc
