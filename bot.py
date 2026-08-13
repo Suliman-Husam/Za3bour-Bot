@@ -2409,12 +2409,11 @@ class ZaboorBot(commands.Bot):
         self.db = None
 
     async def setup_hook(self):
-        """يتم استدعاؤه قبل تسجيل الدخول، ويقوم بمزامنة الأوامر المائلة."""
-        try:
-            synced = await self.tree.sync()
-            logger.info(f"✅ Slash commands synced successfully. Total: {len(synced)} commands.")
-        except Exception as e:
-            logger.error(f"❌ Slash commands sync failed: {e}")
+        """يتم استدعاؤه قبل تسجيل الدخول. نقوم فقط بتسجيل الأوامر مع Discord.
+        يتم استدعاء sync بعد تسجيل جميع الأوامر في setup_slash_commands."""
+        # ملاحظة: تم نقل sync إلى setup_slash_commands لضمان تسجيل جميع الأوامر أولاً.
+        # setup_hook لا يقوم بأي شيء الآن، لكنه ضروري لـ discord.py lifecycle.
+        pass
 
     async def on_ready(self):
         logger.info(f"✅ {BOT_NAME} is online!")
@@ -4245,6 +4244,13 @@ async def setup_slash_commands(bot: ZaboorBot):
         else:
             logger.error(f"Slash command error: {error}")
             await interaction.response.send_message("حدث خطأ أثناء تنفيذ الأمر.", ephemeral=True)
+
+    # بعد تسجيل جميع الأوامر، نقوم بمزامنتها مع Discord
+    try:
+        synced = await bot.tree.sync()
+        logger.info(f"✅ Slash commands synced successfully. Total: {len(synced)} commands.")
+    except Exception as e:
+        logger.error(f"❌ Slash command sync failed: {e}")
 
 # ============================================================
 # 17. تشغيل البوت
