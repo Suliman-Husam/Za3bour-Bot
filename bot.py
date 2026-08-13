@@ -2409,8 +2409,12 @@ class ZaboorBot(commands.Bot):
         self.db = None
 
     async def setup_hook(self):
-        await self.tree.sync()
-        logger.info("✅ Slash commands synced.")
+        """يتم استدعاؤه قبل تسجيل الدخول، ويقوم بمزامنة الأوامر المائلة."""
+        try:
+            synced = await self.tree.sync()
+            logger.info(f"✅ Slash commands synced successfully. Total: {len(synced)} commands.")
+        except Exception as e:
+            logger.error(f"❌ Slash commands sync failed: {e}")
 
     async def on_ready(self):
         logger.info(f"✅ {BOT_NAME} is online!")
@@ -2788,7 +2792,7 @@ class ZaboorBot(commands.Bot):
         """جلب ملخص المستخدم (يعمل مع JSON أو PostgreSQL عبر _get_user_profile)."""
         # هذه الدالة تبقى متزامنة، لكنها تستدعي _get_user_profile التي أصبحت async.
         # لحل هذه المشكلة، سنقوم باستدعائها عبر asyncio.run_coroutine_threadsafe.
-        # لكن بما أن هذه الدالة قد تُستدعى في سياق غير async (مثل _get_server_context)،
+        # لكن بما أن هذه الدالة قد تُستدعى في سياق غير async (مثل _get_server_context),
         # سنقوم بتحويلها إلى async أيضاً، وسنقوم بتعديل _get_server_context لتصبح async.
         # لكن لتجنب التأثير الكبير، سنقوم بإنشاء نسخة جديدة من _get_user_summary_async
         # وسنحتفظ بهذه الدالة للتوافق مع المكالمات القديمة.
