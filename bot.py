@@ -2409,8 +2409,12 @@ class ZaboorBot(commands.Bot):
         self.db = None
 
     async def setup_hook(self):
-        """تم تفريغ setup_hook لأن المزامنة تتم في setup_slash_commands بعد تسجيل الأوامر."""
-        pass
+        """مزامنة Slash Commands بعد تسجيل الدخول."""
+        try:
+            synced = await self.tree.sync()
+            logger.info(f"✅ Slash commands synced successfully. Total: {len(synced)} commands.")
+        except Exception as e:
+            logger.error(f"❌ Slash command sync failed: {e}")
 
     async def on_ready(self):
         logger.info(f"✅ {BOT_NAME} is online!")
@@ -4241,15 +4245,6 @@ async def setup_slash_commands(bot: ZaboorBot):
         else:
             logger.error(f"Slash command error: {error}")
             await interaction.response.send_message("حدث خطأ أثناء تنفيذ الأمر.", ephemeral=True)
-
-    # ============================================================
-    # مزامنة Slash Commands بعد تسجيل جميع الأوامر
-    # ============================================================
-    try:
-        synced = await bot.tree.sync()
-        logger.info(f"✅ Slash commands synced successfully. Total: {len(synced)} commands.")
-    except Exception as e:
-        logger.error(f"❌ Slash command sync failed: {e}")
 
 # ============================================================
 # 17. تشغيل البوت
