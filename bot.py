@@ -2410,9 +2410,27 @@ class ZaboorBot(commands.Bot):
 
     async def setup_hook(self):
         """مزامنة Slash Commands بعد تسجيل الدخول."""
+        # 1. تسجيل الأوامر
+        logger.info("🔧 Registering Slash Commands...")
+        await setup_slash_commands(self)
+        local_commands = self.tree.get_commands()
+        logger.info(f"📋 Slash commands registered in local tree: {len(local_commands)}")
+        if local_commands:
+            cmd_names = [f"/{cmd.name}" for cmd in local_commands]
+            logger.info(f"📋 Registered commands: {', '.join(cmd_names)}")
+        else:
+            logger.error("❌ Slash command registration failed: tree is empty.")
+
+        # 2. مزامنة مع Discord
+        logger.info("🔄 Synchronizing Slash Commands with Discord...")
         try:
             synced = await self.tree.sync()
             logger.info(f"✅ Slash commands synced successfully. Total: {len(synced)} commands.")
+            if synced:
+                synced_names = [f"/{cmd.name}" for cmd in synced]
+                logger.info(f"📋 Synced commands: {', '.join(synced_names)}")
+            else:
+                logger.warning("⚠️ Slash commands synced, but total is 0. Check registration.")
         except Exception as e:
             logger.error(f"❌ Slash command sync failed: {e}")
 
@@ -4251,7 +4269,8 @@ async def setup_slash_commands(bot: ZaboorBot):
 # ============================================================
 async def main():
     bot = ZaboorBot()
-    await setup_slash_commands(bot)
+    # لم نعد بحاجة إلى استدعاء setup_slash_commands هنا،
+    # لأن setup_hook سيتولى التسجيل والمزامنة.
     try:
         await bot.start(DISCORD_TOKEN)
     except discord.LoginFailure:
