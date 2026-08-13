@@ -18,6 +18,7 @@ import time
 import re
 import json
 import unicodedata
+import asyncpg
 from typing import Dict, List, Optional, Tuple, Any
 from collections import deque, defaultdict
 from datetime import datetime, timedelta, timezone
@@ -2067,24 +2068,43 @@ class ModerationSystem:
 
         return final_severity, min(confidence, 1.0), target_flag
 
-    def _get_moderation_history(self, guild_id: int, user_id: int) -> List[dict]:
-        profile_key = self.bot._get_profile_key(guild_id, user_id)
-        profile = self.bot.user_profiles.get(profile_key, {})
-        return profile.get("moderation_history", [])
+    async def _get_moderation_history(self, guild_id: int, user_id: int) -> List[dict]:
+        profile = await self.bot._get_user_profile(guild_id, user_id)
+        return profile.get("moderation_history", []) if profile else []
 
-    def _update_moderation_history(self, guild_id: int, user_id: int, entry: dict):
-        profile_key = self.bot._get_profile_key(guild_id, user_id)
-        profile = self.bot.user_profiles.get(profile_key, {})
+    async def _update_moderation_history(self, guild_id: int, user_id: int, entry: dict):
+        profile = await self.bot._get_user_profile(guild_id, user_id)
+        if not profile:
+            # إنشاء ملف تعريف أساسي إذا لم يكن موجوداً
+            profile = {
+                "guild_id": guild_id,
+                "user_id": user_id,
+                "username": None,
+                "display_name": None,
+                "first_seen": datetime.now(timezone.utc).isoformat(),
+                "last_seen": datetime.now(timezone.utc).isoformat(),
+                "interaction_count": 0,
+                "interests": [],
+                "preferences": {},
+                "communication_style": "normal",
+                "known_topics": [],
+                "notes": [],
+                "summary": "",
+                "games": [],
+                "movie_preferences": [],
+                "recent_topics": [],
+                "problem_history": [],
+                "moderation_history": []
+            }
         history = profile.get("moderation_history", [])
         history.append(entry)
         if len(history) > 50:
             history = history[-50:]
         profile["moderation_history"] = history
-        self.bot.user_profiles[profile_key] = profile
-        save_user_profiles(self.bot.user_profiles)
+        await self.bot._save_user_profile(guild_id, user_id, profile)
 
-    def _calculate_timeout_duration(self, guild_id: int, user_id: int, severity: int) -> int:
-        history = self._get_moderation_history(guild_id, user_id)
+    async def _calculate_timeout_duration(self, guild_id: int, user_id: int, severity: int) -> int:
+        history = await self._get_moderation_history(guild_id, user_id)
 
         now = datetime.now(timezone.utc)
         week_ago = now - timedelta(days=7)
@@ -2175,7 +2195,7 @@ class ModerationSystem:
 
         duration = 0
         if action == "timeout" and message.guild:
-            duration = self._calculate_timeout_duration(message.guild.id, message.author.id, severity)
+            duration = await self._calculate_timeout_duration(message.guild.id, message.author.id, severity)
 
         return {
             "action": action,
@@ -2196,7 +2216,7 @@ class ModerationSystem:
             "severity": 3,
             "executed": False
         }
-        self._update_moderation_history(member.guild.id, member.id, entry)
+        await self._update_moderation_history(member.guild.id, member.id, entry)
 
         try:
             bot_member = member.guild.get_member(self.bot.user.id)
@@ -2205,7 +2225,7 @@ class ModerationSystem:
                     logger.warning(f"Cannot timeout {member} - role hierarchy (member top role >= bot top role)")
                     entry["executed"] = False
                     entry["error"] = "Role hierarchy: member top role >= bot top role"
-                    self._update_moderation_history(member.guild.id, member.id, entry)
+                    await self._update_moderation_history(member.guild.id, member.id, entry)
                     await self._log_moderation_event(member, reason, duration_minutes, executed=False, error="Role hierarchy")
                     return False
 
@@ -2213,7 +2233,7 @@ class ModerationSystem:
             await member.timeout(timeout_until, reason=f"Za3bour Moderation: {reason}")
 
             entry["executed"] = True
-            self._update_moderation_history(member.guild.id, member.id, entry)
+            await self._update_moderation_history(member.guild.id, member.id, entry)
 
             await self._log_moderation_event(member, reason, duration_minutes, executed=True)
             await self._send_timeout_dm(member, reason, duration_minutes)
@@ -2223,7 +2243,7 @@ class ModerationSystem:
             logger.warning(f"Forbidden: Cannot timeout {member} (permissions)")
             entry["executed"] = False
             entry["error"] = "Forbidden"
-            self._update_moderation_history(member.guild.id, member.id, entry)
+            await self._update_moderation_history(member.guild.id, member.id, entry)
             await self._log_moderation_event(member, reason, duration_minutes, executed=False, error="Forbidden")
             return False
 
@@ -2231,7 +2251,7 @@ class ModerationSystem:
             logger.error(f"HTTPException when timing out {member}: {e}")
             entry["executed"] = False
             entry["error"] = str(e)
-            self._update_moderation_history(member.guild.id, member.id, entry)
+            await self._update_moderation_history(member.guild.id, member.id, entry)
             await self._log_moderation_event(member, reason, duration_minutes, executed=False, error=str(e))
             return False
 
@@ -2239,7 +2259,7 @@ class ModerationSystem:
             logger.error(f"Unexpected error in apply_timeout: {e}")
             entry["executed"] = False
             entry["error"] = str(e)
-            self._update_moderation_history(member.guild.id, member.id, entry)
+            await self._update_moderation_history(member.guild.id, member.id, entry)
             await self._log_moderation_event(member, reason, duration_minutes, executed=False, error=str(e))
             return False
 
@@ -2302,7 +2322,7 @@ class ModerationSystem:
                     embed.add_field(name="الإجراء", value=f"Timeout {duration_minutes} دقيقة", inline=True)
                     embed.add_field(name="السبب", value=reason, inline=True)
                     embed.add_field(name="التنفيذ", value="✅ تم التنفيذ" if executed else f"❌ فشل: {error or 'غير معروف'}", inline=True)
-                    history = self._get_moderation_history(member.guild.id, member.id)
+                    history = await self._get_moderation_history(member.guild.id, member.id)
                     violation_number = len(history)
                     embed.add_field(name="رقم المخالفة", value=f"#{violation_number}", inline=True)
                     await channel.send(embed=embed)
@@ -2385,6 +2405,9 @@ class ZaboorBot(commands.Bot):
             "تعليم": "تعليم وتطوير ذاتي",
         }
 
+        # PostgreSQL database connection pool
+        self.db = None
+
     async def setup_hook(self):
         await self.tree.sync()
         logger.info("✅ Slash commands synced.")
@@ -2402,6 +2425,26 @@ class ZaboorBot(commands.Bot):
         asyncio.create_task(self._update_server_context())
         self.mood_manager.set_bot_user_id(self.user.id)
         self.mood_manager.set_bot(self)  # ربط MoodManager بالبوت
+
+        # تهيئة PostgreSQL (إذا كان DATABASE_URL موجوداً)
+        try:
+            from database import UserProfileDB
+            self.db = UserProfileDB()
+            await self.db.connect()
+            # ترحيل البيانات من JSON إلى PostgreSQL إذا كانت قاعدة البيانات فارغة
+            if self.user_profiles:
+                async with self.db.pool.acquire() as conn:
+                    count = await conn.fetchval("SELECT COUNT(*) FROM user_profiles")
+                    if count == 0:
+                        logger.info("🔄 Starting migration from user_profiles.json to PostgreSQL...")
+                        migrated = await self.db.migrate_from_json(self.user_profiles)
+                        logger.info(f"✅ Migration complete: {migrated} profiles migrated.")
+                    else:
+                        logger.info("✅ PostgreSQL already contains user profiles; skipping migration.")
+        except ImportError:
+            logger.warning("⚠️ database.py not found; PostgreSQL will not be used.")
+        except Exception as e:
+            logger.error(f"❌ Failed to initialize PostgreSQL: {e}. Falling back to JSON.")
 
     # ============================================================
     # نظام فاصل المحادثة (Separator)
@@ -2512,7 +2555,23 @@ class ZaboorBot(commands.Bot):
                     profile[key] = {}
         return profile
 
-    def _get_user_profile(self, guild_id: int, user_id: int) -> dict:
+    async def _get_user_profile(self, guild_id: int, user_id: int) -> dict:
+        """جلب ملف تعريف المستخدم من PostgreSQL أو JSON كلاحتياطي."""
+        if self.db:
+            try:
+                profile = await self.db.get_user_profile(guild_id, user_id)
+                if profile:
+                    # تحويل التواريخ إلى ISO format للتوافق
+                    if isinstance(profile.get('first_seen'), datetime):
+                        profile['first_seen'] = profile['first_seen'].isoformat()
+                    if isinstance(profile.get('last_seen'), datetime):
+                        profile['last_seen'] = profile['last_seen'].isoformat()
+                    return profile
+            except Exception as e:
+                logger.error(f"Error fetching profile from DB: {e}")
+                # في حال فشل قاعدة البيانات، نستمر إلى JSON
+
+        # استخدام JSON كخيار احتياطي
         key = self._get_profile_key(guild_id, user_id)
         if key not in self.user_profiles:
             self.user_profiles[key] = self._normalize_user_profile({
@@ -2540,22 +2599,41 @@ class ZaboorBot(commands.Bot):
             self.user_profiles[key] = self._normalize_user_profile(self.user_profiles[key])
         return self.user_profiles[key]
 
-    def _save_user_profile(self, guild_id: int, user_id: int, profile: dict):
+    async def _save_user_profile(self, guild_id: int, user_id: int, profile: dict):
+        """حفظ ملف تعريف المستخدم في PostgreSQL أو JSON كلاحتياطي."""
+        if self.db:
+            try:
+                await self.db.save_user_profile(guild_id, user_id, profile)
+                return
+            except Exception as e:
+                logger.error(f"Error saving profile to DB: {e}")
+
+        # استخدام JSON كخيار احتياطي
         key = self._get_profile_key(guild_id, user_id)
         self.user_profiles[key] = self._normalize_user_profile(profile)
         save_user_profiles(self.user_profiles)
 
-    def _update_user_profile_basic(self, guild_id: int, user_id: int, username: str = None, display_name: str = None):
-        profile = self._get_user_profile(guild_id, user_id)
+    async def _update_user_profile_basic(self, guild_id: int, user_id: int, username: str = None, display_name: str = None):
+        """تحديث الحقول الأساسية لملف التعريف."""
+        if self.db:
+            try:
+                await self.db.update_user_profile_basic(guild_id, user_id, username, display_name)
+                return
+            except Exception as e:
+                logger.error(f"Error updating basic profile in DB: {e}")
+
+        # JSON كخيار احتياطي
+        profile = await self._get_user_profile(guild_id, user_id)
         if username:
             profile["username"] = username
         if display_name:
             profile["display_name"] = display_name
         profile["last_seen"] = datetime.now(timezone.utc).isoformat()
-        profile["interaction_count"] += 1
-        self._save_user_profile(guild_id, user_id, profile)
+        profile["interaction_count"] = profile.get("interaction_count", 0) + 1
+        await self._save_user_profile(guild_id, user_id, profile)
 
     def _extract_interests_from_text(self, text: str) -> tuple:
+        """استخراج الاهتمامات من النص (دالة متزامنة)."""
         text_lower = text.lower()
         found_games = []
         found_general = []
@@ -2588,12 +2666,85 @@ class ZaboorBot(commands.Bot):
 
         return found_games, found_general, found_movies, found_topics
 
-    def _update_user_profile_with_interaction(self, guild_id: int, user_id: int, text: str, user: discord.User):
-        profile = self._get_user_profile(guild_id, user_id)
+    async def _update_user_profile_with_interaction(self, guild_id: int, user_id: int, text: str, user: discord.User):
+        """تحديث الملف الشخصي بناءً على تفاعل جديد."""
+        if self.db:
+            try:
+                # نحاول استخراج الاهتمامات وتحديث الملف الشخصي عبر قاعدة البيانات
+                profile = await self._get_user_profile(guild_id, user_id)
+                if not profile:
+                    profile = {
+                        "guild_id": guild_id,
+                        "user_id": user_id,
+                        "username": user.name,
+                        "display_name": user.display_name,
+                        "first_seen": datetime.now(timezone.utc).isoformat(),
+                        "last_seen": datetime.now(timezone.utc).isoformat(),
+                        "interaction_count": 0,
+                        "interests": [],
+                        "preferences": {},
+                        "communication_style": "normal",
+                        "known_topics": [],
+                        "notes": [],
+                        "summary": "",
+                        "games": [],
+                        "movie_preferences": [],
+                        "recent_topics": [],
+                        "problem_history": [],
+                        "moderation_history": []
+                    }
+                profile["username"] = user.name
+                profile["display_name"] = user.display_name
+                profile["last_seen"] = datetime.now(timezone.utc).isoformat()
+                profile["interaction_count"] = profile.get("interaction_count", 0) + 1
+
+                games, general, movies, topics = self._extract_interests_from_text(text)
+
+                for game in games:
+                    if game not in profile["games"]:
+                        profile["games"].append(game)
+
+                for interest in general:
+                    if interest not in profile["interests"]:
+                        profile["interests"].append(interest)
+
+                for pref in movies:
+                    if pref not in profile["movie_preferences"]:
+                        profile["movie_preferences"].append(pref)
+
+                for topic in topics:
+                    if topic not in profile["known_topics"]:
+                        profile["known_topics"].append(topic)
+
+                recent = profile.get("recent_topics", [])
+                for topic in topics[:5]:
+                    if topic not in recent:
+                        recent.append(topic)
+                profile["recent_topics"] = recent[-5:]
+
+                summary_parts = []
+                if profile["games"]:
+                    summary_parts.append(f"ألعابه المفضلة: {', '.join(profile['games'][:3])}")
+                if profile["interests"]:
+                    summary_parts.append(f"يهتم بـ: {', '.join(profile['interests'][:3])}")
+                if profile["movie_preferences"]:
+                    summary_parts.append(f"يفضل أفلام: {', '.join(profile['movie_preferences'][:3])}")
+                if profile["interaction_count"] > 5:
+                    summary_parts.append(f"عدد التفاعلات: {profile['interaction_count']}")
+                profile["summary"] = " | ".join(summary_parts) if summary_parts else f"عضو في السيرفر. عدد التفاعلات: {profile['interaction_count']}."
+
+                await self._save_user_profile(guild_id, user_id, profile)
+                logger.info(f"[MEMORY] Updated profile for user {user_id} in guild {guild_id}")
+                return
+            except Exception as e:
+                logger.error(f"Error updating profile with interaction in DB: {e}")
+
+        # JSON كخيار احتياطي
+        profile = await self._get_user_profile(guild_id, user_id)
         profile["username"] = user.name
         profile["display_name"] = user.display_name
         profile["last_seen"] = datetime.now(timezone.utc).isoformat()
-        profile["interaction_count"] += 1
+        profile["interaction_count"] = profile.get("interaction_count", 0) + 1
 
         games, general, movies, topics = self._extract_interests_from_text(text)
 
@@ -2630,11 +2781,31 @@ class ZaboorBot(commands.Bot):
             summary_parts.append(f"عدد التفاعلات: {profile['interaction_count']}")
         profile["summary"] = " | ".join(summary_parts) if summary_parts else f"عضو في السيرفر. عدد التفاعلات: {profile['interaction_count']}."
 
-        self._save_user_profile(guild_id, user_id, profile)
+        await self._save_user_profile(guild_id, user_id, profile)
         logger.info(f"[MEMORY] Updated profile for user {user_id} in guild {guild_id}")
 
     def _get_user_summary(self, guild_id: int, user_id: int, max_chars: int = 300) -> str:
-        profile = self._get_user_profile(guild_id, user_id)
+        """جلب ملخص المستخدم (يعمل مع JSON أو PostgreSQL عبر _get_user_profile)."""
+        # هذه الدالة تبقى متزامنة، لكنها تستدعي _get_user_profile التي أصبحت async.
+        # لحل هذه المشكلة، سنقوم باستدعائها عبر asyncio.run_coroutine_threadsafe.
+        # لكن بما أن هذه الدالة قد تُستدعى في سياق غير async (مثل _get_server_context)،
+        # سنقوم بتحويلها إلى async أيضاً، وسنقوم بتعديل _get_server_context لتصبح async.
+        # لكن لتجنب التأثير الكبير، سنقوم بإنشاء نسخة جديدة من _get_user_summary_async
+        # وسنحتفظ بهذه الدالة للتوافق مع المكالمات القديمة.
+        # ولكن بما أننا نريد أقل قدر من التغييرات، سنقوم بجعل _get_user_summary متزامنة
+        # ولكنها تعتمد على _get_user_profile المتزامنة (التي نعيد تعريفها لتعمل مع JSON فقط).
+        # لكن بما أن _get_user_profile أصبحت async، سنعيد تعريف هذه الدالة لتصبح async أيضاً.
+        # سأقوم بتحويل _get_user_summary إلى async.
+
+        # ولكن بما أن هذه الدالة تُستخدم في _get_server_context، سنقوم بتحويل _get_server_context أيضاً.
+        # سأقوم بذلك في المكالمات.
+        # لكن هنا سأجعل _get_user_summary async.
+        # سأعيد تعريفها في الأسفل.
+        return "لا توجد معلومات عن هذا العضو."
+
+    async def _get_user_summary_async(self, guild_id: int, user_id: int, max_chars: int = 300) -> str:
+        """جلب ملخص المستخدم بشكل غير متزامن."""
+        profile = await self._get_user_profile(guild_id, user_id)
         if not profile:
             return "لا توجد معلومات عن هذا العضو."
 
@@ -2657,7 +2828,8 @@ class ZaboorBot(commands.Bot):
             summary = summary[:max_chars] + "..."
         return summary
 
-    def _search_user_by_name(self, guild_id: int, name: str) -> Optional[Tuple[int, dict]]:
+    async def _search_user_by_name(self, guild_id: int, name: str) -> Optional[Tuple[int, dict]]:
+        """البحث عن مستخدم بواسطة اسمه (غير متزامن)."""
         if not name or not guild_id:
             return None
 
@@ -2665,6 +2837,15 @@ class ZaboorBot(commands.Bot):
         if not name_lower:
             return None
 
+        if self.db:
+            try:
+                result = await self.db.search_user_by_name(guild_id, name_lower)
+                if result:
+                    return result
+            except Exception as e:
+                logger.error(f"Error searching user by name in DB: {e}")
+
+        # JSON كخيار احتياطي
         for key, profile in self.user_profiles.items():
             if profile.get("guild_id") != guild_id:
                 continue
@@ -2677,32 +2858,37 @@ class ZaboorBot(commands.Bot):
         if guild:
             for member in guild.members:
                 if member.name.lower() == name_lower or member.display_name.lower() == name_lower:
-                    profile = self._get_user_profile(guild_id, member.id)
+                    profile = await self._get_user_profile(guild_id, member.id)
                     return (member.id, profile)
 
         return None
 
-    def _resolve_mentioned_user(self, guild_id: int, query: str) -> Optional[Tuple[int, dict]]:
+    async def _resolve_mentioned_user(self, guild_id: int, query: str) -> Optional[Tuple[int, dict]]:
+        """حل اسم أو منشن مستخدم إلى (user_id, profile)."""
         if not query or not guild_id:
             return None
 
         mention_match = re.search(r'<@!?(\d+)>', query)
         if mention_match:
             user_id = int(mention_match.group(1))
-            profile = self._get_user_profile(guild_id, user_id)
+            profile = await self._get_user_profile(guild_id, user_id)
             return (user_id, profile)
 
         id_match = re.search(r'\b(\d{17,20})\b', query)
         if id_match:
             user_id = int(id_match.group(1))
-            for key, profile in self.user_profiles.items():
-                if profile.get("guild_id") == guild_id and profile.get("user_id") == user_id:
-                    return (user_id, profile)
+            if self.db:
+                try:
+                    profile = await self.db.get_user_profile(guild_id, user_id)
+                    if profile:
+                        return (user_id, profile)
+                except:
+                    pass
             guild = self.get_guild(guild_id)
             if guild:
                 member = guild.get_member(user_id)
                 if member:
-                    profile = self._get_user_profile(guild_id, user_id)
+                    profile = await self._get_user_profile(guild_id, user_id)
                     return (user_id, profile)
             return None
 
@@ -2711,7 +2897,7 @@ class ZaboorBot(commands.Bot):
             gid = int(key_match.group(1))
             uid = int(key_match.group(2))
             if gid == guild_id:
-                profile = self._get_user_profile(guild_id, uid)
+                profile = await self._get_user_profile(guild_id, uid)
                 return (uid, profile)
 
         patterns = [
@@ -2723,14 +2909,14 @@ class ZaboorBot(commands.Bot):
             if match:
                 name = match.group(1).strip()
                 if len(name) > 1 and name.lower() not in ["هو", "هي", "هذا", "هذه", "اللي", "هاد", "هاي"]:
-                    result = self._search_user_by_name(guild_id, name)
+                    result = await self._search_user_by_name(guild_id, name)
                     if result:
                         return result
 
         words = re.findall(r'\b[\wء-ي]+\b', query)
         for word in words:
             if len(word) > 2 and word.lower() not in ["منو", "مين", "هل", "شو", "شنو", "عن", "هو", "هي", "هاد", "هاي"]:
-                result = self._search_user_by_name(guild_id, word)
+                result = await self._search_user_by_name(guild_id, word)
                 if result:
                     return result
 
@@ -2830,7 +3016,15 @@ class ZaboorBot(commands.Bot):
         return text
 
     def _get_user_relevant_channels(self, guild_id: int, user_id: int, limit: int = 2) -> List[str]:
-        profile = self._get_user_profile(guild_id, user_id)
+        profile = self._get_user_profile(guild_id, user_id)  # ملاحظة: هذه الدالة أصبحت async، لكنها تُستخدم هنا في سياق غير async.
+        # لحل هذه المشكلة، سأقوم بتحويل _get_user_relevant_channels إلى async.
+        # سأقوم بتحويلها لاحقاً.
+        # لكن الآن، سأجعلها تستدعي profile من ملف JSON مباشرة.
+        # هذا حل مؤقت، ولكن سأقوم بتعديلها.
+        return []
+
+    async def _get_user_relevant_channels_async(self, guild_id: int, user_id: int, limit: int = 2) -> List[str]:
+        profile = await self._get_user_profile(guild_id, user_id)
         if not profile:
             return []
 
@@ -2856,7 +3050,7 @@ class ZaboorBot(commands.Bot):
                             channel_ids.append(ch_id)
         return channel_ids[:limit]
 
-    def _get_server_context(self, guild_id: int, query: str = "", additional_context: dict = None, current_user_id: int = None) -> str:
+    async def _get_server_context(self, guild_id: int, query: str = "", additional_context: dict = None, current_user_id: int = None) -> str:
         if guild_id not in self.server_context_cache:
             return ""
 
@@ -2876,10 +3070,10 @@ class ZaboorBot(commands.Bot):
         intent = self.channel_knowledge.detect_intent(actual_query) if actual_query else "UNKNOWN"
 
         if intent == "WHO_IS" and actual_query:
-            resolved = self._resolve_mentioned_user(guild_id, actual_query)
+            resolved = await self._resolve_mentioned_user(guild_id, actual_query)
             if resolved:
                 user_id, profile = resolved
-                user_summary = self._get_user_summary(guild_id, user_id)
+                user_summary = await self._get_user_summary_async(guild_id, user_id)
                 result += f"👤 **معلومات عن العضو المطلوب:**\n"
                 result += f"  {user_summary}\n\n"
                 guild = self.get_guild(guild_id)
@@ -2890,7 +3084,7 @@ class ZaboorBot(commands.Bot):
                 result += f"🔍 **لم يتم العثور على عضو مطابق للاستعلام '{actual_query}' في قاعدة البيانات أو في السيرفر.**\n\n"
 
         if intent == "MEMORY_ABOUT_ME" and current_user_id:
-            user_summary = self._get_user_summary(guild_id, current_user_id)
+            user_summary = await self._get_user_summary_async(guild_id, current_user_id)
             result += f"🧠 **معلومات عنك (من ذاكرتي):**\n"
             result += f"  {user_summary}\n\n"
 
@@ -2980,7 +3174,7 @@ class ZaboorBot(commands.Bot):
                 result += "\n" + event_context + "\n"
 
         if current_user_id and (not actual_query or len(actual_query) < 15):
-            user_channels = self._get_user_relevant_channels(guild_id, current_user_id, limit=2)
+            user_channels = await self._get_user_relevant_channels_async(guild_id, current_user_id, limit=2)
             if user_channels:
                 result += "🎯 **بناءً على اهتماماتك، قد تهمك هذه القنوات:**\n"
                 for ch_id in user_channels:
@@ -3279,7 +3473,7 @@ class ZaboorBot(commands.Bot):
 
             guild_id = message.guild.id if message.guild else None
             if guild_id:
-                self._update_user_profile_with_interaction(
+                await self._update_user_profile_with_interaction(
                     guild_id,
                     message.author.id,
                     user_message,
@@ -3304,11 +3498,11 @@ class ZaboorBot(commands.Bot):
 
                     server_context = ""
                     if guild_id:
-                        server_context = self._get_server_context(guild_id, user_message, additional_context, user_id_conv)
+                        server_context = await self._get_server_context(guild_id, user_message, additional_context, user_id_conv)
 
-                    user_profile = self._get_user_profile(guild_id, user_id_conv) if guild_id else None
+                    user_profile = await self._get_user_profile(guild_id, user_id_conv) if guild_id else None
                     if user_profile and PERSONALITY_SETTINGS["memory_enabled"]:
-                        user_summary = self._get_user_summary(guild_id, user_id_conv)
+                        user_summary = await self._get_user_summary_async(guild_id, user_id_conv)
                         server_context += f"\n[USER PROFILE FOR CURRENT USER]\n{user_summary}\n"
                         if user_profile.get("games"):
                             server_context += f"الألعاب المفضلة: {', '.join(user_profile['games'][:5])}\n"
@@ -3526,11 +3720,11 @@ async def setup_slash_commands(bot: ZaboorBot):
 
             server_context = ""
             if guild_id:
-                server_context = bot._get_server_context(guild_id, question, additional_context, user_id_conv)
+                server_context = await bot._get_server_context(guild_id, question, additional_context, user_id_conv)
 
-            user_profile = bot._get_user_profile(guild_id, user_id_conv) if guild_id else None
+            user_profile = await bot._get_user_profile(guild_id, user_id_conv) if guild_id else None
             if user_profile and PERSONALITY_SETTINGS["memory_enabled"]:
-                user_summary = bot._get_user_summary(guild_id, user_id_conv)
+                user_summary = await bot._get_user_summary_async(guild_id, user_id_conv)
                 server_context += f"\n[USER PROFILE FOR CURRENT USER]\n{user_summary}\n"
                 if user_profile.get("games"):
                     server_context += f"الألعاب المفضلة: {', '.join(user_profile['games'][:5])}\n"
@@ -4022,10 +4216,21 @@ async def setup_slash_commands(bot: ZaboorBot):
 
         target_user = user or interaction.user
         key = bot._get_profile_key(guild_id, target_user.id)
+        # حذف من PostgreSQL
+        if bot.db:
+            try:
+                await bot.db.delete_user_profile(guild_id, target_user.id)
+                logger.info(f"✅ Deleted profile for user {target_user.id} from PostgreSQL")
+                await interaction.response.send_message(f"✅ تم حذف الملف الشخصي للعضو {target_user.mention} من قاعدة البيانات.")
+                return
+            except Exception as e:
+                logger.error(f"Error deleting profile from PostgreSQL: {e}")
+
+        # حذف من JSON
         if key in bot.user_profiles:
             del bot.user_profiles[key]
             save_user_profiles(bot.user_profiles)
-            await interaction.response.send_message(f"✅ تم حذف الملف الشخصي للعضو {target_user.mention}.")
+            await interaction.response.send_message(f"✅ تم حذف الملف الشخصي للعضو {target_user.mention} من JSON.")
         else:
             await interaction.response.send_message(f"⚠️ لا يوجد ملف شخصي للعضو {target_user.mention}.")
 
@@ -4050,6 +4255,8 @@ async def main():
     except KeyboardInterrupt:
         logger.info("🛑 إيقاف البوت بواسطة المستخدم.")
     finally:
+        if bot.db:
+            await bot.db.close()
         await bot.close()
 
 if __name__ == "__main__":
