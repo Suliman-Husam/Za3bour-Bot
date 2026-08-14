@@ -2081,8 +2081,8 @@ class ModerationSystem:
                 "user_id": user_id,
                 "username": None,
                 "display_name": None,
-                "first_seen": datetime.now(timezone.utc).isoformat(),
-                "last_seen": datetime.now(timezone.utc).isoformat(),
+                "first_seen": datetime.now(timezone.utc),  # تم التعديل: datetime بدلاً من isoformat
+                "last_seen": datetime.now(timezone.utc),   # تم التعديل: datetime بدلاً من isoformat
                 "interaction_count": 0,
                 "interests": [],
                 "preferences": {},
@@ -2111,7 +2111,12 @@ class ModerationSystem:
         recent_violations = []
         for h in history:
             try:
-                if datetime.fromisoformat(h["timestamp"]) > week_ago:
+                # محاولة تحويل النص إلى datetime إذا كان من نوع str
+                if isinstance(h.get("timestamp"), str):
+                    ts = datetime.fromisoformat(h["timestamp"].replace('+00:00', ''))
+                else:
+                    ts = h["timestamp"]
+                if ts > week_ago:
                     recent_violations.append(h)
             except:
                 pass
@@ -2120,7 +2125,11 @@ class ModerationSystem:
         recent_minutes = []
         for h in history:
             try:
-                if (now - datetime.fromisoformat(h["timestamp"])).total_seconds() < 600:
+                if isinstance(h.get("timestamp"), str):
+                    ts = datetime.fromisoformat(h["timestamp"].replace('+00:00', ''))
+                else:
+                    ts = h["timestamp"]
+                if (now - ts).total_seconds() < 600:
                     recent_minutes.append(h)
             except:
                 pass
@@ -2551,8 +2560,8 @@ class ZaboorBot(commands.Bot):
             "user_id": None,
             "username": None,
             "display_name": None,
-            "first_seen": datetime.now(timezone.utc).isoformat(),
-            "last_seen": datetime.now(timezone.utc).isoformat(),
+            "first_seen": datetime.now(timezone.utc),  # تم التعديل: datetime بدلاً من isoformat
+            "last_seen": datetime.now(timezone.utc),   # تم التعديل: datetime بدلاً من isoformat
             "interaction_count": 0,
             "interests": [],
             "preferences": {},
@@ -2575,6 +2584,16 @@ class ZaboorBot(commands.Bot):
             elif key == "preferences":
                 if not isinstance(profile[key], dict):
                     profile[key] = {}
+        # تحويل أي قيم تاريخية من str إلى datetime (للتوافق مع البيانات القديمة)
+        for key in ["first_seen", "last_seen"]:
+            if key in profile and isinstance(profile[key], str):
+                try:
+                    # محاولة تحويل النص إلى datetime، وإزالة المنطقة الزمنية +00:00 إن وجدت
+                    dt_str = profile[key].replace('+00:00', '')
+                    profile[key] = datetime.fromisoformat(dt_str)
+                except (ValueError, TypeError):
+                    # إذا فشل التحويل، نستخدم الوقت الحالي
+                    profile[key] = datetime.now(timezone.utc)
         return profile
 
     async def _get_user_profile(self, guild_id: int, user_id: int) -> dict:
@@ -2583,11 +2602,14 @@ class ZaboorBot(commands.Bot):
             try:
                 profile = await self.db.get_user_profile(guild_id, user_id)
                 if profile:
-                    # تحويل التواريخ إلى ISO format للتوافق
-                    if isinstance(profile.get('first_seen'), datetime):
-                        profile['first_seen'] = profile['first_seen'].isoformat()
-                    if isinstance(profile.get('last_seen'), datetime):
-                        profile['last_seen'] = profile['last_seen'].isoformat()
+                    # تحويل التواريخ من str إلى datetime إذا كانت مخزنة كنصوص
+                    for key in ["first_seen", "last_seen"]:
+                        if key in profile and isinstance(profile[key], str):
+                            try:
+                                dt_str = profile[key].replace('+00:00', '')
+                                profile[key] = datetime.fromisoformat(dt_str)
+                            except (ValueError, TypeError):
+                                profile[key] = datetime.now(timezone.utc)
                     return profile
             except Exception as e:
                 logger.error(f"Error fetching profile from DB: {e}")
@@ -2601,8 +2623,8 @@ class ZaboorBot(commands.Bot):
                 "user_id": user_id,
                 "username": None,
                 "display_name": None,
-                "first_seen": datetime.now(timezone.utc).isoformat(),
-                "last_seen": datetime.now(timezone.utc).isoformat(),
+                "first_seen": datetime.now(timezone.utc),      # تم التعديل: datetime
+                "last_seen": datetime.now(timezone.utc),       # تم التعديل: datetime
                 "interaction_count": 0,
                 "interests": [],
                 "preferences": {},
@@ -2650,7 +2672,7 @@ class ZaboorBot(commands.Bot):
             profile["username"] = username
         if display_name:
             profile["display_name"] = display_name
-        profile["last_seen"] = datetime.now(timezone.utc).isoformat()
+        profile["last_seen"] = datetime.now(timezone.utc)   # تم التعديل: datetime بدلاً من isoformat
         profile["interaction_count"] = profile.get("interaction_count", 0) + 1
         await self._save_user_profile(guild_id, user_id, profile)
 
@@ -2700,8 +2722,8 @@ class ZaboorBot(commands.Bot):
                         "user_id": user_id,
                         "username": user.name,
                         "display_name": user.display_name,
-                        "first_seen": datetime.now(timezone.utc).isoformat(),
-                        "last_seen": datetime.now(timezone.utc).isoformat(),
+                        "first_seen": datetime.now(timezone.utc),      # تم التعديل: datetime
+                        "last_seen": datetime.now(timezone.utc),       # تم التعديل: datetime
                         "interaction_count": 0,
                         "interests": [],
                         "preferences": {},
@@ -2717,7 +2739,7 @@ class ZaboorBot(commands.Bot):
                     }
                 profile["username"] = user.name
                 profile["display_name"] = user.display_name
-                profile["last_seen"] = datetime.now(timezone.utc).isoformat()
+                profile["last_seen"] = datetime.now(timezone.utc)   # تم التعديل: datetime
                 profile["interaction_count"] = profile.get("interaction_count", 0) + 1
 
                 games, general, movies, topics = self._extract_interests_from_text(text)
@@ -2765,7 +2787,7 @@ class ZaboorBot(commands.Bot):
         profile = await self._get_user_profile(guild_id, user_id)
         profile["username"] = user.name
         profile["display_name"] = user.display_name
-        profile["last_seen"] = datetime.now(timezone.utc).isoformat()
+        profile["last_seen"] = datetime.now(timezone.utc)   # تم التعديل: datetime
         profile["interaction_count"] = profile.get("interaction_count", 0) + 1
 
         games, general, movies, topics = self._extract_interests_from_text(text)
