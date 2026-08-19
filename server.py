@@ -3,90 +3,182 @@
 
 """
 Za3bour-Bot HTTP Server for Render Web Service
------------------------------------------------
-هذا الملف يعمل كنقطة دخول (Entry Point) لتشغيل كل من:
-- Discord Bot (باستخدام الكود الموجود في bot.py)
-- HTTP Web Server صغير يستمع على المنفذ المطلوب من Render
 
-الهدف: تمكين Render من اكتشاف منفذ مفتوح لتشغيل Web Service.
+يشغل:
+- Discord Bot
+- HTTP Server لـ Render
+
+ويتعامل مع أخطاء Discord المؤقتة مثل 429 بدون
+إعادة تشغيل سريعة ومتكررة للعملية.
 """
 
 import os
 import asyncio
 import logging
+
 from aiohttp import web
 from bot import ZaboorBot
 
-# إعدادات التسجيل
+
+# ============================================================
+# Logging
+# ============================================================
+
 logging.basicConfig(
     level=logging.INFO,
     format="[%(levelname)s] %(asctime)s - %(message)s",
     datefmt="%Y-%m-%d %H:%M:%S",
 )
+
 logger = logging.getLogger(__name__)
 
+
 # ============================================================
-# 1. معالجات الـ HTTP
+# HTTP Handlers
 # ============================================================
 
 async def handle_root(request):
-    """نقطة النهاية الرئيسية."""
-    return web.Response(text="Za3bour Bot is online. Use /health for status.")
+    return web.Response(
+        text="Za3bour Bot is online. Use /health for status."
+    )
+
 
 async def handle_health(request):
-    """نقطة نهاية فحص الصحة (Health Check) لـ Render و UptimeRobot."""
     return web.Response(text="OK")
 
+
 # ============================================================
-# 2. تشغيل HTTP Server
+# HTTP Server
 # ============================================================
 
 async def run_http_server():
-    """
-    تشغيل HTTP Server باستخدام aiohttp.
-    يستخدم PORT من البيئة (Render) أو قيمة افتراضية للتطوير المحلي.
-    يستمع على 0.0.0.0 ليسمح بالوصول من خارج الحاوية.
-    """
     app = web.Application()
-    app.router.add_get('/', handle_root)
-    app.router.add_get('/health', handle_health)
+
+    app.router.add_get("/", handle_root)
+    app.router.add_get("/health", handle_health)
 
     runner = web.AppRunner(app)
-    await runner.setup()
 
-    port = int(os.getenv("PORT", 10000))
-    site = web.TCPSite(runner, "0.0.0.0", port)
-    await site.start()
+    try:
+        await runner.setup()
 
-    logger.info(f"✅ Web server started on 0.0.0.0:{port}")
-    logger.info("✅ Health endpoint available at /health")
-    logger.info("✅ Root endpoint available at /")
+        port = int(os.getenv("PORT", "10000"))
 
-    # الحفاظ على الخادم قيد التشغيل (يظل معلقاً)
-    await asyncio.Event().wait()
+        site = web.TCPSite(
+            runner,
+            "0.0.0.0",
+            port
+        )
+
+        await site.start()
+
+        logger.info(
+            f"✅ Web server started on 0.0.0.0:{port}"
+        )
+
+        logger.info(
+            "✅ Health endpoint available at /health"
+        )
+
+        logger.info(
+            "✅ Root endpoint available at /"
+        )
+
+        # إبقاء HTTP server يعمل
+        await asyncio.Event().wait()
+
+    finally:
+        logger.info("🛑 Shutting down HTTP server...")
+        await runner.cleanup()
+
 
 # ============================================================
-# 3. نقطة الدخول الرئيسية
+# Discord Bot
+# ============================================================
+
+async def run_discord_bot():
+    token = os.getenv("DISCORD_TOKEN")
+
+    if not token:
+        logger.error(
+            "❌ DISCORD_TOKEN environment variable is missing."
+        )
+        return
+
+    bot = ZaboorBot()
+
+    try:
+        logger.info("🤖 Starting Discord bot...")
+
+        await bot.start(token)
+
+    except Exception as e:
+        logger.exception(
+            f"❌ Discord bot stopped with error: {e}"
+        )
+
+    finally:
+        if not bot.is_closed():
+            await bot.close()
+
+        logger.info(
+            "🛑 Discord bot connection closed."
+        )
+
+
+# ============================================================
+# Main
 # ============================================================
 
 async def main():
-    """
-    تشغيل كلاً من:
-      - HTTP Server (في الخلفية)
-      - Discord Bot (في المقدمة)
-    في نفس Event Loop لمنع أي تعارض.
-    """
-    # إنشاء البوت
-    bot = ZaboorBot()
 
-    # تشغيل HTTP Server و Discord Bot بالتوازي
-    await asyncio.gather(
-        run_http_server(),
-        bot.start(os.getenv("DISCORD_TOKEN"))
+    logger.info("🚀 Starting Za3bour-Bot service...")
+
+    http_task = asyncio.create_task(
+        run_http_server()
     )
 
+    discord_task = asyncio.create_task(
+        run_discord_bot()
+    )
+
+    try:
+
+        done, pending = await asyncio.wait(
+            [http_task, discord_task],
+            return_when=asyncio.FIRST_EXCEPTION
+        )
+
+        for task in done:
+
+            exception = task.exception()
+
+            if exception:
+                logger.error(
+                    f"❌ Service task failed: {exception}"
+                )
+
+    finally:
+
+        for task in pending:
+            task.cancel()
+
+        await asyncio.gather(
+            *pending,
+            return_exceptions=True
+        )
+
+
+# ============================================================
+# Entry Point
+# ============================================================
+
 if __name__ == "__main__":
+
     try:
         asyncio.run(main())
+
     except KeyboardInterrupt:
-        logger.info("🛑 تم إيقاف الخدمة بواسطة المستخدم.")
+        logger.info(
+            "🛑 Service stopped by user."
+        )
