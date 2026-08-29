@@ -54,6 +54,10 @@ OPENROUTER_BASE_URL = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/ap
 OPENROUTER_REQUEST_TIMEOUT = int(os.getenv("OPENROUTER_REQUEST_TIMEOUT", "60"))
 OPENROUTER_KEY_COOLDOWN = int(os.getenv("OPENROUTER_KEY_COOLDOWN", "60"))  # seconds
 
+# Concurrent Processing Settings
+ZABBOUR_QUEUE_SIZE = int(os.getenv("ZABBOUR_QUEUE_SIZE", "50"))
+ZABBOUR_IDLE_TIMEOUT = int(os.getenv("ZABBOUR_IDLE_TIMEOUT", "300"))  # 5 minutes
+
 if not DISCORD_TOKEN:
     raise ValueError("❌ DISCORD_TOKEN غير موجود في ملف .env")
 
@@ -2372,7 +2376,7 @@ class ZaboorBot(commands.Bot):
 
         self._processed_message_ids = set()
         self._max_processed_ids = 1000
-        self._is_processing = False
+        self._processed_ids_lock = asyncio.Lock()
 
         # نظام فاصل المحادثة (4 دقائق)
         self.separator_tasks: Dict[int, asyncio.Task] = {}  # channel_id -> task
@@ -2417,6 +2421,13 @@ class ZaboorBot(commands.Bot):
         # PostgreSQL database connection pool
         self.db = None
 
+        # ===== نظام المعالجة المتزامن =====
+        self.conversation_queues: Dict[str, asyncio.Queue] = {}
+        self.conversation_tasks: Dict[str, asyncio.Task] = {}
+        self.conversation_queue_sizes: Dict[str, int] = {}   # اختياري لتتبع الحجم
+        self.shutdown_event = asyncio.Event()
+        self.idle_timeout = ZABBOUR_IDLE_TIMEOUT
+
     async def setup_hook(self):
         """مزامنة Slash Commands بعد تسجيل الدخول."""
         # 1. تسجيل الأوامر
@@ -2455,7 +2466,7 @@ class ZaboorBot(commands.Bot):
         await self.change_presence(activity=activity)
         asyncio.create_task(self._update_server_context())
         self.mood_manager.set_bot_user_id(self.user.id)
-        self.mood_manager.set_bot(self)  # ربط MoodManager بالبوت
+        self.mood_manager.set_bot(self)
 
         # تهيئة PostgreSQL (إذا كان DATABASE_URL موجوداً)
         try:
@@ -2477,12 +2488,14 @@ class ZaboorBot(commands.Bot):
         except Exception as e:
             logger.error(f"❌ Failed to initialize PostgreSQL: {e}. Falling back to JSON.")
 
+        # بدء مهمة مراقبة وإدارة الطوابير (اختيارية)
+        # لا حاجة لبدء عمال، لأنهم يبدأون عند الحاجة.
+
     # ============================================================
-    # نظام فاصل المحادثة (Separator)
+    # نظام فاصل المحادثة (Separator) - لم يتغير
     # ============================================================
 
     def _cancel_separator_task(self, channel_id: int):
-        """إلغاء مهمة الفاصل لقناة معينة."""
         if channel_id in self.separator_tasks:
             task = self.separator_tasks.pop(channel_id)
             if not task.done():
@@ -2490,23 +2503,16 @@ class ZaboorBot(commands.Bot):
             logger.debug(f"Separator task cancelled for channel {channel_id}")
 
     def _schedule_separator(self, channel_id: int):
-        """جدولة إرسال الفاصل بعد 4 دقائق."""
-        # إلغاء أي مهمة سابقة
         self._cancel_separator_task(channel_id)
-        # إعادة تعيين الحالة
         self.separator_sent[channel_id] = False
-        # إنشاء مهمة جديدة
         task = asyncio.create_task(self._separator_delayed_send(channel_id))
         self.separator_tasks[channel_id] = task
 
     async def _separator_delayed_send(self, channel_id: int):
-        """انتظر 4 دقائق ثم أرسل الفاصل."""
         try:
             await asyncio.sleep(self.separator_delay)
-            # التأكد من عدم إلغاء المهمة
             if channel_id not in self.separator_tasks:
                 return
-            # التأكد من عدم إرسال الفاصل بالفعل
             if self.separator_sent.get(channel_id, False):
                 return
             await self._send_separator(channel_id)
@@ -2516,15 +2522,12 @@ class ZaboorBot(commands.Bot):
             logger.error(f"Error in separator task for channel {channel_id}: {e}")
 
     async def _send_separator(self, channel_id: int):
-        """إرسال صورة الفاصل إلى القناة."""
         channel = self.get_channel(channel_id)
         if not channel or not isinstance(channel, discord.TextChannel):
             logger.warning(f"Channel {channel_id} not found or not text channel")
             return
-        # التأكد من أننا لم نرسل بالفعل
         if self.separator_sent.get(channel_id, False):
             return
-        # إرسال الصورة
         file_path = "assets/space.line.png"
         if not os.path.exists(file_path):
             logger.error(f"Separator image not found: {file_path}")
@@ -2537,18 +2540,14 @@ class ZaboorBot(commands.Bot):
         except Exception as e:
             logger.error(f"Failed to send separator to channel {channel_id}: {e}")
         finally:
-            # إزالة المهمة
             self.separator_tasks.pop(channel_id, None)
 
     def _reset_conversation_timer(self, channel_id: int):
-        """إعادة تعيين مؤقت المحادثة عند رسالة جديدة."""
-        # إذا كانت القناة لديها فاصل مرسل، نعيد تعيين الحالة
         self.separator_sent[channel_id] = False
-        # جدولة مهمة جديدة
         self._schedule_separator(channel_id)
 
     # ============================================================
-    # نظام الذاكرة الدائم للأعضاء (Persistent User Memory) - مُحسَّن
+    # نظام الذاكرة الدائم للأعضاء (Persistent User Memory) - لم يتغير
     # ============================================================
 
     def _get_profile_key(self, guild_id: int, user_id: int) -> str:
@@ -2560,8 +2559,8 @@ class ZaboorBot(commands.Bot):
             "user_id": None,
             "username": None,
             "display_name": None,
-            "first_seen": datetime.now(timezone.utc),  # تم التعديل: datetime بدلاً من isoformat
-            "last_seen": datetime.now(timezone.utc),   # تم التعديل: datetime بدلاً من isoformat
+            "first_seen": datetime.now(timezone.utc),
+            "last_seen": datetime.now(timezone.utc),
             "interaction_count": 0,
             "interests": [],
             "preferences": {},
@@ -2584,25 +2583,20 @@ class ZaboorBot(commands.Bot):
             elif key == "preferences":
                 if not isinstance(profile[key], dict):
                     profile[key] = {}
-        # تحويل أي قيم تاريخية من str إلى datetime (للتوافق مع البيانات القديمة)
         for key in ["first_seen", "last_seen"]:
             if key in profile and isinstance(profile[key], str):
                 try:
-                    # محاولة تحويل النص إلى datetime، وإزالة المنطقة الزمنية +00:00 إن وجدت
                     dt_str = profile[key].replace('+00:00', '')
                     profile[key] = datetime.fromisoformat(dt_str)
                 except (ValueError, TypeError):
-                    # إذا فشل التحويل، نستخدم الوقت الحالي
                     profile[key] = datetime.now(timezone.utc)
         return profile
 
     async def _get_user_profile(self, guild_id: int, user_id: int) -> dict:
-        """جلب ملف تعريف المستخدم من PostgreSQL أو JSON كلاحتياطي."""
         if self.db:
             try:
                 profile = await self.db.get_user_profile(guild_id, user_id)
                 if profile:
-                    # تحويل التواريخ من str إلى datetime إذا كانت مخزنة كنصوص
                     for key in ["first_seen", "last_seen"]:
                         if key in profile and isinstance(profile[key], str):
                             try:
@@ -2613,9 +2607,7 @@ class ZaboorBot(commands.Bot):
                     return profile
             except Exception as e:
                 logger.error(f"Error fetching profile from DB: {e}")
-                # في حال فشل قاعدة البيانات، نستمر إلى JSON
 
-        # استخدام JSON كخيار احتياطي
         key = self._get_profile_key(guild_id, user_id)
         if key not in self.user_profiles:
             self.user_profiles[key] = self._normalize_user_profile({
@@ -2623,8 +2615,8 @@ class ZaboorBot(commands.Bot):
                 "user_id": user_id,
                 "username": None,
                 "display_name": None,
-                "first_seen": datetime.now(timezone.utc),      # تم التعديل: datetime
-                "last_seen": datetime.now(timezone.utc),       # تم التعديل: datetime
+                "first_seen": datetime.now(timezone.utc),
+                "last_seen": datetime.now(timezone.utc),
                 "interaction_count": 0,
                 "interests": [],
                 "preferences": {},
@@ -2644,7 +2636,6 @@ class ZaboorBot(commands.Bot):
         return self.user_profiles[key]
 
     async def _save_user_profile(self, guild_id: int, user_id: int, profile: dict):
-        """حفظ ملف تعريف المستخدم في PostgreSQL أو JSON كلاحتياطي."""
         if self.db:
             try:
                 await self.db.save_user_profile(guild_id, user_id, profile)
@@ -2652,13 +2643,11 @@ class ZaboorBot(commands.Bot):
             except Exception as e:
                 logger.error(f"Error saving profile to DB: {e}")
 
-        # استخدام JSON كخيار احتياطي
         key = self._get_profile_key(guild_id, user_id)
         self.user_profiles[key] = self._normalize_user_profile(profile)
         save_user_profiles(self.user_profiles)
 
     async def _update_user_profile_basic(self, guild_id: int, user_id: int, username: str = None, display_name: str = None):
-        """تحديث الحقول الأساسية لملف التعريف."""
         if self.db:
             try:
                 await self.db.update_user_profile_basic(guild_id, user_id, username, display_name)
@@ -2666,18 +2655,16 @@ class ZaboorBot(commands.Bot):
             except Exception as e:
                 logger.error(f"Error updating basic profile in DB: {e}")
 
-        # JSON كخيار احتياطي
         profile = await self._get_user_profile(guild_id, user_id)
         if username:
             profile["username"] = username
         if display_name:
             profile["display_name"] = display_name
-        profile["last_seen"] = datetime.now(timezone.utc)   # تم التعديل: datetime بدلاً من isoformat
+        profile["last_seen"] = datetime.now(timezone.utc)
         profile["interaction_count"] = profile.get("interaction_count", 0) + 1
         await self._save_user_profile(guild_id, user_id, profile)
 
     def _extract_interests_from_text(self, text: str) -> tuple:
-        """استخراج الاهتمامات من النص (دالة متزامنة)."""
         text_lower = text.lower()
         found_games = []
         found_general = []
@@ -2711,10 +2698,8 @@ class ZaboorBot(commands.Bot):
         return found_games, found_general, found_movies, found_topics
 
     async def _update_user_profile_with_interaction(self, guild_id: int, user_id: int, text: str, user: discord.User):
-        """تحديث الملف الشخصي بناءً على تفاعل جديد."""
         if self.db:
             try:
-                # نحاول استخراج الاهتمامات وتحديث الملف الشخصي عبر قاعدة البيانات
                 profile = await self._get_user_profile(guild_id, user_id)
                 if not profile:
                     profile = {
@@ -2722,8 +2707,8 @@ class ZaboorBot(commands.Bot):
                         "user_id": user_id,
                         "username": user.name,
                         "display_name": user.display_name,
-                        "first_seen": datetime.now(timezone.utc),      # تم التعديل: datetime
-                        "last_seen": datetime.now(timezone.utc),       # تم التعديل: datetime
+                        "first_seen": datetime.now(timezone.utc),
+                        "last_seen": datetime.now(timezone.utc),
                         "interaction_count": 0,
                         "interests": [],
                         "preferences": {},
@@ -2739,7 +2724,7 @@ class ZaboorBot(commands.Bot):
                     }
                 profile["username"] = user.name
                 profile["display_name"] = user.display_name
-                profile["last_seen"] = datetime.now(timezone.utc)   # تم التعديل: datetime
+                profile["last_seen"] = datetime.now(timezone.utc)
                 profile["interaction_count"] = profile.get("interaction_count", 0) + 1
 
                 games, general, movies, topics = self._extract_interests_from_text(text)
@@ -2783,11 +2768,10 @@ class ZaboorBot(commands.Bot):
             except Exception as e:
                 logger.error(f"Error updating profile with interaction in DB: {e}")
 
-        # JSON كخيار احتياطي
         profile = await self._get_user_profile(guild_id, user_id)
         profile["username"] = user.name
         profile["display_name"] = user.display_name
-        profile["last_seen"] = datetime.now(timezone.utc)   # تم التعديل: datetime
+        profile["last_seen"] = datetime.now(timezone.utc)
         profile["interaction_count"] = profile.get("interaction_count", 0) + 1
 
         games, general, movies, topics = self._extract_interests_from_text(text)
@@ -2828,27 +2812,7 @@ class ZaboorBot(commands.Bot):
         await self._save_user_profile(guild_id, user_id, profile)
         logger.info(f"[MEMORY] Updated profile for user {user_id} in guild {guild_id}")
 
-    def _get_user_summary(self, guild_id: int, user_id: int, max_chars: int = 300) -> str:
-        """جلب ملخص المستخدم (يعمل مع JSON أو PostgreSQL عبر _get_user_profile)."""
-        # هذه الدالة تبقى متزامنة، لكنها تستدعي _get_user_profile التي أصبحت async.
-        # لحل هذه المشكلة، سنقوم باستدعائها عبر asyncio.run_coroutine_threadsafe.
-        # لكن بما أن هذه الدالة قد تُستدعى في سياق غير async (مثل _get_server_context),
-        # سنقوم بتحويلها إلى async أيضاً، وسنقوم بتعديل _get_server_context لتصبح async.
-        # لكن لتجنب التأثير الكبير، سنقوم بإنشاء نسخة جديدة من _get_user_summary_async
-        # وسنحتفظ بهذه الدالة للتوافق مع المكالمات القديمة.
-        # ولكن بما أننا نريد أقل قدر من التغييرات، سنقوم بجعل _get_user_summary متزامنة
-        # ولكنها تعتمد على _get_user_profile المتزامنة (التي نعيد تعريفها لتعمل مع JSON فقط).
-        # لكن بما أن _get_user_profile أصبحت async، سنعيد تعريف هذه الدالة لتصبح async أيضاً.
-        # سأقوم بتحويل _get_user_summary إلى async.
-
-        # ولكن بما أن هذه الدالة تُستخدم في _get_server_context، سنقوم بتحويل _get_server_context أيضاً.
-        # سأقوم بذلك في المكالمات.
-        # لكن هنا سأجعل _get_user_summary async.
-        # سأعيد تعريفها في الأسفل.
-        return "لا توجد معلومات عن هذا العضو."
-
     async def _get_user_summary_async(self, guild_id: int, user_id: int, max_chars: int = 300) -> str:
-        """جلب ملخص المستخدم بشكل غير متزامن."""
         profile = await self._get_user_profile(guild_id, user_id)
         if not profile:
             return "لا توجد معلومات عن هذا العضو."
@@ -2873,7 +2837,6 @@ class ZaboorBot(commands.Bot):
         return summary
 
     async def _search_user_by_name(self, guild_id: int, name: str) -> Optional[Tuple[int, dict]]:
-        """البحث عن مستخدم بواسطة اسمه (غير متزامن)."""
         if not name or not guild_id:
             return None
 
@@ -2889,7 +2852,6 @@ class ZaboorBot(commands.Bot):
             except Exception as e:
                 logger.error(f"Error searching user by name in DB: {e}")
 
-        # JSON كخيار احتياطي
         for key, profile in self.user_profiles.items():
             if profile.get("guild_id") != guild_id:
                 continue
@@ -2908,7 +2870,6 @@ class ZaboorBot(commands.Bot):
         return None
 
     async def _resolve_mentioned_user(self, guild_id: int, query: str) -> Optional[Tuple[int, dict]]:
-        """حل اسم أو منشن مستخدم إلى (user_id, profile)."""
         if not query or not guild_id:
             return None
 
@@ -2967,7 +2928,7 @@ class ZaboorBot(commands.Bot):
         return None
 
     # ============================================================
-    # تحديث سياق السيرفر (مُوسَّع بذاكرة الأعضاء وربطها بالمعرفة)
+    # تحديث سياق السيرفر - لم يتغير
     # ============================================================
 
     async def _update_server_context(self):
@@ -3058,14 +3019,6 @@ class ZaboorBot(commands.Bot):
         text = re.sub(r'CHANNEL[_\- ]*ID', '', text, flags=re.IGNORECASE)
 
         return text
-
-    def _get_user_relevant_channels(self, guild_id: int, user_id: int, limit: int = 2) -> List[str]:
-        profile = self._get_user_profile(guild_id, user_id)  # ملاحظة: هذه الدالة أصبحت async، لكنها تُستخدم هنا في سياق غير async.
-        # لحل هذه المشكلة، سأقوم بتحويل _get_user_relevant_channels إلى async.
-        # سأقوم بتحويلها لاحقاً.
-        # لكن الآن، سأجعلها تستدعي profile من ملف JSON مباشرة.
-        # هذا حل مؤقت، ولكن سأقوم بتعديلها.
-        return []
 
     async def _get_user_relevant_channels_async(self, guild_id: int, user_id: int, limit: int = 2) -> List[str]:
         profile = await self._get_user_profile(guild_id, user_id)
@@ -3376,7 +3329,169 @@ class ZaboorBot(commands.Bot):
             return False
 
     # ============================================================
-    # معالجة الرسائل (مُوسَّعة بالذاكرة والفلترة)
+    # دوال نظام المعالجة المتزامن
+    # ============================================================
+
+    def _get_conversation_key(self, message: discord.Message) -> str:
+        """إنشاء مفتاح فريد للمحادثة بناءً على السيرفر والقناة والـ thread والمستخدم."""
+        guild_id = message.guild.id if message.guild else 0
+        channel_id = message.channel.id
+        thread_id = message.thread.id if message.thread else 0
+        user_id = message.author.id
+        return f"{guild_id}:{channel_id}:{thread_id}:{user_id}"
+
+    def _get_or_create_queue(self, key: str) -> asyncio.Queue:
+        if key not in self.conversation_queues:
+            self.conversation_queues[key] = asyncio.Queue(maxsize=ZABBOUR_QUEUE_SIZE)
+        return self.conversation_queues[key]
+
+    async def _start_consumer(self, key: str):
+        """بدء مهمة مستهلك للمفتاح إذا لم تكن موجودة."""
+        if key in self.conversation_tasks and not self.conversation_tasks[key].done():
+            return
+        task = asyncio.create_task(self._consumer(key))
+        self.conversation_tasks[key] = task
+
+    async def _consumer(self, key: str):
+        """مهمة مستهلك لمفتاح معين: تستهلك من الطابور وتعالج الرسائل بالترتيب."""
+        queue = self.conversation_queues.get(key)
+        if not queue:
+            logger.warning(f"Consumer started for key {key} but queue not found.")
+            return
+
+        try:
+            while not self.shutdown_event.is_set():
+                try:
+                    payload = await asyncio.wait_for(queue.get(), timeout=self.idle_timeout)
+                except asyncio.TimeoutError:
+                    # انتهت مهلة الخمول، ننهي المهمة
+                    logger.debug(f"Consumer for key {key} idle timeout, stopping.")
+                    break
+                except asyncio.CancelledError:
+                    break
+
+                # معالجة الرسالة
+                try:
+                    await self._process_message(payload)
+                except Exception as e:
+                    logger.error(f"Error processing message from queue (key {key}): {e}")
+                finally:
+                    queue.task_done()
+
+        finally:
+            # إزالة المهمة عند الانتهاء
+            if key in self.conversation_tasks:
+                del self.conversation_tasks[key]
+            # إذا كان الطابور لا يزال يحتوي على عناصر ولم نغلق، نبدأ مهمة جديدة
+            if not queue.empty() and not self.shutdown_event.is_set():
+                asyncio.create_task(self._start_consumer(key))
+
+    async def _process_message(self, payload: dict):
+        """
+        منطق معالجة الرسالة الكامل (مستخرج من on_message).
+        يتم استدعاؤه من المستهلك.
+        """
+        message = payload["message"]
+        reply_context = payload.get("reply_context")
+        user_message = payload["user_message"]
+        is_mention = payload.get("is_mention", False)
+
+        # التحقق من التكرار مرة أخرى (حماية إضافية)
+        if message.id in self._processed_message_ids:
+            logger.info(f"[DUPLICATE] Ignoring already processed message ID in worker: {message.id}")
+            return
+
+        guild_id = message.guild.id if message.guild else None
+        channel_id = message.channel.id
+        user_id_conv = message.author.id
+        user_display_name = message.author.display_name
+
+        # تحديث الملف الشخصي والتفاعل
+        if guild_id:
+            await self._update_user_profile_with_interaction(
+                guild_id,
+                message.author.id,
+                user_message,
+                message.author
+            )
+
+        # تحديث المزاج باستخدام النص الأصلي
+        if PERSONALITY_SETTINGS["mood_enabled"]:
+            self.mood_manager.update_from_text(message.content, bot_user_id=self.user.id, message=message)
+
+        mood_label = self.mood_manager.get_mood_label()
+        mood_instruction = self.mood_manager.get_mood_instruction()
+
+        # جلب التاريخ والسياق
+        history = self.memory.get_history(guild_id, channel_id, user_id_conv)
+        additional_context = self.memory.get_context(guild_id, channel_id, user_id_conv)
+
+        server_context = ""
+        if guild_id:
+            server_context = await self._get_server_context(guild_id, user_message, additional_context, user_id_conv)
+
+        # جلب الملف الشخصي للمستخدم الحالي
+        user_profile = await self._get_user_profile(guild_id, user_id_conv) if guild_id else None
+        if user_profile and PERSONALITY_SETTINGS["memory_enabled"]:
+            user_summary = await self._get_user_summary_async(guild_id, user_id_conv)
+            server_context += f"\n[USER PROFILE FOR CURRENT USER]\n{user_summary}\n"
+            if user_profile.get("games"):
+                server_context += f"الألعاب المفضلة: {', '.join(user_profile['games'][:5])}\n"
+
+        # إضافة رسالة المستخدم إلى الذاكرة
+        self.memory.add_message(guild_id, channel_id, user_id_conv, "user", user_message, user_display_name)
+
+        # بناء الـ System Prompt
+        system_prompt = self.get_system_prompt_with_mood(
+            mood_label, server_context, user_message, mood_instruction
+        )
+
+        user_message_with_name = f"[{user_display_name}]: {user_message}"
+
+        # استدعاء الـ AI
+        response = await self.ai_client.ask(
+            system_prompt=system_prompt,
+            conversation_history=history,
+            user_message=user_message_with_name,
+        )
+
+        # تنقية الرد
+        response = self._sanitize_response(response, guild_id)
+
+        # إضافة رد المساعد إلى الذاكرة
+        self.memory.add_message(guild_id, channel_id, user_id_conv, "assistant", response)
+
+        # تحديث السياق (الفعالية الحالية)
+        event = self.channel_knowledge.get_current_event()
+        if event and event.get("enabled"):
+            self.memory.update_context(guild_id, channel_id, user_id_conv, {
+                "last_event": event,
+                "last_intent": self.channel_knowledge.detect_intent(user_message)
+            })
+        else:
+            self.memory.update_context(guild_id, channel_id, user_id_conv, {
+                "last_event": None,
+                "last_intent": self.channel_knowledge.detect_intent(user_message)
+            })
+
+        # إرسال الرد إلى Discord
+        await self._send_safe_response(
+            message.channel,
+            response,
+            reference=reply_context,
+            mention_author=False
+        )
+
+        # إضافة ID الرسالة إلى مجموعة المعالجة (لمنع التكرار)
+        async with self._processed_ids_lock:
+            if len(self._processed_message_ids) > self._max_processed_ids:
+                self._processed_message_ids.clear()
+            self._processed_message_ids.add(message.id)
+
+        logger.info(f"[AI] Successfully processed message ID: {message.id}")
+
+    # ============================================================
+    # معالجة الرسائل (on_message) - تم تعديلها للاستخدام المتزامن
     # ============================================================
 
     async def on_message(self, message: discord.Message):
@@ -3387,230 +3502,145 @@ class ZaboorBot(commands.Bot):
             logger.info(f"[DUPLICATE] Ignoring already processed message ID: {message.id}")
             return
 
-        if self._is_processing:
-            logger.warning("[BUSY] Bot is already processing another message, skipping.")
+        content = message.content.strip()
+
+        # الفلاتر الأساسية
+        if '*' in content:
+            logger.info(f"[FILTER] Ignored message with '*' from {message.author}")
             return
 
-        self._is_processing = True
-        try:
-            if len(self._processed_message_ids) > self._max_processed_ids:
-                self._processed_message_ids.clear()
-                logger.info("🧹 Cleaned processed message IDs set.")
+        if is_emoji_only(content):
+            logger.info(f"[FILTER] Ignored emoji-only message from {message.author}")
+            return
 
-            content = message.content.strip()
+        if content in ['?', '؟', '.']:
+            logger.info(f"[FILTER] Ignored punctuation-only message from {message.author}")
+            return
 
-            if '*' in content:
-                logger.info(f"[FILTER] Ignored message with '*' from {message.author}")
-                self._processed_message_ids.add(message.id)
-                self._is_processing = False
-                return
+        # تحديد ما إذا كان يجب الرد
+        should_respond = False
+        reply_context = None
+        user_message = ""
 
-            if is_emoji_only(content):
-                logger.info(f"[FILTER] Ignored emoji-only message from {message.author}")
-                self._processed_message_ids.add(message.id)
-                self._is_processing = False
-                return
+        if RESPOND_TO_MENTIONS and self.user in message.mentions:
+            should_respond = True
+            clean_content = re.sub(rf"<@!?{self.user.id}>", "", content).strip()
+            if not clean_content:
+                clean_content = "السلام عليكم"
+            user_message = clean_content
+            reply_context = message
 
-            if content in ['?', '؟', '.']:
-                logger.info(f"[FILTER] Ignored punctuation-only message from {message.author}")
-                self._processed_message_ids.add(message.id)
-                self._is_processing = False
-                return
-
-            should_respond = False
-            reply_context = None
-            user_message = ""
-
-            if RESPOND_TO_MENTIONS and self.user in message.mentions:
+        elif RESPOND_TO_REPLIES and message.reference:
+            ref = message.reference
+            if ref.resolved and ref.resolved.author.id == self.user.id:
                 should_respond = True
-                clean_content = re.sub(rf"<@!?{self.user.id}>", "", content).strip()
-                if not clean_content:
-                    clean_content = "السلام عليكم"
-                user_message = clean_content  # للـ AI
+                user_message = content
                 reply_context = message
 
-            elif RESPOND_TO_REPLIES and message.reference:
-                ref = message.reference
-                if ref.resolved and ref.resolved.author.id == self.user.id:
-                    should_respond = True
-                    user_message = content
-                    reply_context = message
+        elif AUTO_CHAT_ENABLED and AUTO_CHAT_CHANNEL_ID:
+            if message.channel.id == AUTO_CHAT_CHANNEL_ID:
+                should_respond = True
+                user_message = content
+                reply_context = message
 
-            elif AUTO_CHAT_ENABLED and AUTO_CHAT_CHANNEL_ID:
-                if message.channel.id == AUTO_CHAT_CHANNEL_ID:
-                    should_respond = True
-                    user_message = content
-                    reply_context = message
-
-            if not should_respond:
-                guild_id = message.guild.id if message.guild else None
-                if guild_id is not None:
-                    guild_config = self.config.get("guilds", {}).get(str(guild_id), {})
-                    ai_chat_channel_id = guild_config.get("ai_chat_channel_id")
-                    if ai_chat_channel_id is not None and message.channel.id == ai_chat_channel_id:
-                        if not content.startswith('/'):
-                            should_respond = True
-                            user_message = content
-                            reply_context = message
-
-            # إذا كانت الرسالة معتبرة، نقوم بإدارة مؤقت الفاصل
-            if should_respond:
-                # تحديث مؤقت الفاصل للقناة
-                self._reset_conversation_timer(message.channel.id)
-
-            moderation_result = None
-            if MODERATION_ENABLED and should_respond:
-                moderation_result = await self.moderation.moderate_message(message)
-                if moderation_result:
-                    if moderation_result["action"] == "timeout":
-                        target = moderation_result.get("target")
-                        if target and isinstance(target, discord.Member):
-                            duration = moderation_result.get("duration", TIMEOUT_DURATION_MINUTES)
-                            success = await self.moderation.apply_timeout(
-                                target,
-                                moderation_result["reason"],
-                                duration
-                            )
-                            if success:
-                                await message.channel.send(
-                                    f"🛡️ {target.mention} تم وضعه في Timeout لمدة {duration} دقيقة بسبب: {moderation_result['reason']}",
-                                    reference=message,
-                                    mention_author=False
-                                )
-                                # تمرير النص الأصلي (مع المنشن) إلى Mood
-                                self.mood_manager.update_from_text(content, is_moderation_violation=True, bot_user_id=self.user.id, message=message)
-                                self._processed_message_ids.add(message.id)
-                            else:
-                                await message.channel.send(
-                                    "⚠️ لم أتمكن من تطبيق Timeout على العضو، قد لا أملك الصلاحيات الكافية أو أن العضو أعلى مني في الترتيب.",
-                                    reference=message,
-                                    mention_author=False
-                                )
-                            self._is_processing = False
-                            return
-
-            if not should_respond:
-                await self.process_commands(message)
-                self._is_processing = False
-                return
-
-            if reply_context is not None and self.user in message.mentions:
-                cooldown_dict = self.user_cooldowns
-                cooldown_time = USER_COOLDOWN
-            else:
-                cooldown_dict = self.ai_chat_cooldowns
-                cooldown_time = AI_CHAT_COOLDOWN
-
-            user_id = str(message.author.id)
-            now = time.time()
-            if user_id in cooldown_dict:
-                if now - cooldown_dict[user_id] < cooldown_time:
-                    await message.channel.send(
-                        "على مهلك يا وحش 😂 خليني ألحق أجاوبك.",
-                        reference=message,
-                        mention_author=False,
-                    )
-                    self._processed_message_ids.add(message.id)
-                    self._is_processing = False
-                    return
-            cooldown_dict[user_id] = now
-
+        if not should_respond:
             guild_id = message.guild.id if message.guild else None
-            if guild_id:
-                await self._update_user_profile_with_interaction(
-                    guild_id,
-                    message.author.id,
-                    user_message,
-                    message.author
-                )
+            if guild_id is not None:
+                guild_config = self.config.get("guilds", {}).get(str(guild_id), {})
+                ai_chat_channel_id = guild_config.get("ai_chat_channel_id")
+                if ai_chat_channel_id is not None and message.channel.id == ai_chat_channel_id:
+                    if not content.startswith('/'):
+                        should_respond = True
+                        user_message = content
+                        reply_context = message
 
-            # ===== تحديث Mood باستخدام النص الأصلي (مع المنشن) مع تمرير كائن الرسالة =====
-            if PERSONALITY_SETTINGS["mood_enabled"]:
-                self.mood_manager.update_from_text(content, bot_user_id=self.user.id, message=message)
+        # تحديث مؤقت الفاصل
+        if should_respond:
+            self._reset_conversation_timer(message.channel.id)
 
-            mood_label = self.mood_manager.get_mood_label()
-            mood_instruction = self.mood_manager.get_mood_instruction()
+        # التعديل
+        moderation_result = None
+        if MODERATION_ENABLED and should_respond:
+            moderation_result = await self.moderation.moderate_message(message)
+            if moderation_result:
+                if moderation_result["action"] == "timeout":
+                    target = moderation_result.get("target")
+                    if target and isinstance(target, discord.Member):
+                        duration = moderation_result.get("duration", TIMEOUT_DURATION_MINUTES)
+                        success = await self.moderation.apply_timeout(
+                            target,
+                            moderation_result["reason"],
+                            duration
+                        )
+                        if success:
+                            await message.channel.send(
+                                f"🛡️ {target.mention} تم وضعه في Timeout لمدة {duration} دقيقة بسبب: {moderation_result['reason']}",
+                                reference=message,
+                                mention_author=False
+                            )
+                            # تحديث المزاج بسبب المخالفة
+                            self.mood_manager.update_from_text(content, is_moderation_violation=True, bot_user_id=self.user.id, message=message)
+                        else:
+                            await message.channel.send(
+                                "⚠️ لم أتمكن من تطبيق Timeout على العضو، قد لا أملك الصلاحيات الكافية أو أن العضو أعلى مني في الترتيب.",
+                                reference=message,
+                                mention_author=False
+                            )
+                        return
 
-            async with message.channel.typing():
-                try:
-                    channel_id = message.channel.id
-                    user_id_conv = message.author.id
-                    user_display_name = message.author.display_name
-
-                    history = self.memory.get_history(guild_id, channel_id, user_id_conv)
-                    additional_context = self.memory.get_context(guild_id, channel_id, user_id_conv)
-
-                    server_context = ""
-                    if guild_id:
-                        server_context = await self._get_server_context(guild_id, user_message, additional_context, user_id_conv)
-
-                    user_profile = await self._get_user_profile(guild_id, user_id_conv) if guild_id else None
-                    if user_profile and PERSONALITY_SETTINGS["memory_enabled"]:
-                        user_summary = await self._get_user_summary_async(guild_id, user_id_conv)
-                        server_context += f"\n[USER PROFILE FOR CURRENT USER]\n{user_summary}\n"
-                        if user_profile.get("games"):
-                            server_context += f"الألعاب المفضلة: {', '.join(user_profile['games'][:5])}\n"
-
-                    self.memory.add_message(guild_id, channel_id, user_id_conv, "user", user_message, user_display_name)
-
-                    system_prompt = self.get_system_prompt_with_mood(
-                        mood_label, server_context, user_message, mood_instruction
-                    )
-
-                    user_message_with_name = f"[{user_display_name}]: {user_message}"
-
-                    response = await self.ai_client.ask(
-                        system_prompt=system_prompt,
-                        conversation_history=history,
-                        user_message=user_message_with_name,
-                    )
-
-                    response = self._sanitize_response(response, guild_id)
-
-                    self.memory.add_message(guild_id, channel_id, user_id_conv, "assistant", response)
-
-                    event = self.channel_knowledge.get_current_event()
-                    if event and event.get("enabled"):
-                        self.memory.update_context(guild_id, channel_id, user_id_conv, {
-                            "last_event": event,
-                            "last_intent": self.channel_knowledge.detect_intent(user_message)
-                        })
-                    else:
-                        self.memory.update_context(guild_id, channel_id, user_id_conv, {
-                            "last_event": None,
-                            "last_intent": self.channel_knowledge.detect_intent(user_message)
-                        })
-
-                    await self._send_safe_response(
-                        message.channel,
-                        response,
-                        reference=reply_context,
-                        mention_author=False
-                    )
-
-                    self._processed_message_ids.add(message.id)
-                    logger.info(f"[AI] Successfully processed message ID: {message.id}")
-
-                except asyncio.TimeoutError:
-                    await message.channel.send(
-                        "يا زلمة شكلي علّقت شوي 😂 جرّب ابعتلي مرة ثانية.",
-                        reference=reply_context,
-                        mention_author=False,
-                    )
-                    self._processed_message_ids.add(message.id)
-                except Exception as e:
-                    logger.error(f"Unhandled error in on_message: {e}")
-                    await message.channel.send(
-                        "آسف، صار عندي عطل تقني 🛠️ حاول مرة ثانية.",
-                        reference=reply_context,
-                        mention_author=False,
-                    )
-                    self._processed_message_ids.add(message.id)
-
+        if not should_respond:
             await self.process_commands(message)
+            return
 
-        finally:
-            self._is_processing = False
+        # التحقق من Cooldown
+        if reply_context is not None and self.user in message.mentions:
+            cooldown_dict = self.user_cooldowns
+            cooldown_time = USER_COOLDOWN
+        else:
+            cooldown_dict = self.ai_chat_cooldowns
+            cooldown_time = AI_CHAT_COOLDOWN
+
+        user_id_str = str(message.author.id)
+        now = time.time()
+        if user_id_str in cooldown_dict:
+            if now - cooldown_dict[user_id_str] < cooldown_time:
+                await message.channel.send(
+                    "على مهلك يا وحش 😂 خليني ألحق أجاوبك.",
+                    reference=message,
+                    mention_author=False,
+                )
+                return
+        cooldown_dict[user_id_str] = now
+
+        # إنشاء مفتاح المحادثة
+        key = self._get_conversation_key(message)
+        queue = self._get_or_create_queue(key)
+
+        # إنشاء الحمولة (payload)
+        payload = {
+            "message": message,
+            "reply_context": reply_context,
+            "user_message": user_message,
+            "is_mention": self.user in message.mentions
+        }
+
+        # إضافة إلى الطابور
+        try:
+            queue.put_nowait(payload)
+        except asyncio.QueueFull:
+            await message.channel.send(
+                "آسف، الطابور ممتلئ حالياً 😅 حاول مرة ثانية بعد شوي.",
+                reference=message,
+                mention_author=False,
+            )
+            logger.warning(f"Queue full for key {key}, dropped message {message.id}")
+            return
+
+        # بدء مهمة المستهلك إذا لم تكن موجودة
+        await self._start_consumer(key)
+
+        # معالجة الأوامر (ربما لا حاجة، لكن للحفاظ على التوافق)
+        await self.process_commands(message)
 
     # ============================================================
     # دوال مساعدة قديمة (محفوظة للتوافق)
@@ -3689,6 +3719,47 @@ class ZaboorBot(commands.Bot):
             return
         logger.error(f"Command error: {error}")
         await ctx.send("حدث خطأ أثناء تنفيذ الأمر. حاول مرة أخرى.")
+
+    # ============================================================
+    # إيقاف التشغيل النظيف
+    # ============================================================
+
+    async def close(self):
+        """إيقاف البوت بشكل نظيف مع إلغاء جميع المهام والطوابير."""
+        logger.info("🛑 Shutting down gracefully...")
+
+        # إشارة الإيقاف
+        self.shutdown_event.set()
+
+        # إلغاء مهام المستهلكين
+        for key, task in list(self.conversation_tasks.items()):
+            if not task.done():
+                task.cancel()
+        # انتظار انتهاء المهام مع مهلة
+        if self.conversation_tasks:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*self.conversation_tasks.values(), return_exceptions=True),
+                    timeout=10.0
+                )
+            except asyncio.TimeoutError:
+                logger.warning("Timeout waiting for consumer tasks to finish.")
+            except Exception as e:
+                logger.error(f"Error during task cancellation: {e}")
+
+        # إلغاء مهام الفاصل
+        for task in self.separator_tasks.values():
+            if not task.done():
+                task.cancel()
+
+        # إغلاق اتصال قاعدة البيانات
+        if self.db:
+            await self.db.close()
+
+        # إغلاق اتصال Discord
+        await super().close()
+        logger.info("✅ Bot shut down successfully.")
+
 
 # ============================================================
 # 16. أوامر Slash Commands (مُحسَّنة مع الأوامر الجديدة وحذف /zaboor_profile)
@@ -3889,7 +3960,6 @@ async def setup_slash_commands(bot: ZaboorBot):
         await interaction.response.send_message(embed=embed)
 
     # ========== الأوامر الإدارية ==========
-    # حماية الأوامر الإدارية بحيث لا تظهر ولا تُستخدم إلا من قبل الإداريين
     @tree.command(name="set_moderation_log", description="تحديد قناة تسجيل المخالفات")
     @app_commands.default_permissions(administrator=True)
     @app_commands.checks.has_permissions(administrator=True)
@@ -4247,7 +4317,6 @@ async def setup_slash_commands(bot: ZaboorBot):
         await interaction.response.send_message(embed=embed)
 
     # ========== أوامر حذف الملف الشخصي (للمشرفين) ==========
-    # تم حذف /zaboor_profile، ولم يتبق سوى /zaboor_profile_delete
 
     @tree.command(name="zaboor_profile_delete", description="حذف ملفك الشخصي (للمشرفين فقط)")
     @app_commands.default_permissions(administrator=True)
@@ -4291,8 +4360,6 @@ async def setup_slash_commands(bot: ZaboorBot):
 # ============================================================
 async def main():
     bot = ZaboorBot()
-    # لم نعد بحاجة إلى استدعاء setup_slash_commands هنا،
-    # لأن setup_hook سيتولى التسجيل والمزامنة.
     try:
         await bot.start(DISCORD_TOKEN)
     except discord.LoginFailure:
