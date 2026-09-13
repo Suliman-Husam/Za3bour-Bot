@@ -201,6 +201,9 @@ class MoodManager:
         # مرجع للبوت (للوصول إلى common_games)
         self.bot = None
 
+        # BUG 6 fix: تهيئة bot_user_id افتراضياً لتجنب AttributeError إذا استُخدم قبل on_ready
+        self.bot_user_id = None
+
     def set_bot(self, bot):
         """ربط MoodManager بالبوت الرئيسي للوصول إلى common_games."""
         self.bot = bot
@@ -230,9 +233,12 @@ class MoodManager:
         يعيد: 'bot', 'user', 'game', 'general'
         """
         # 1. التحقق من أن الرسالة هي رد على البوت
-        if message and message.reference and message.reference.resolved:
-            if message.reference.resolved.author.id == self.bot.user.id:
-                return 'bot'
+        # BUG 5 fix: حماية من DeletedReferencedMessage (resolved ليس None لكن author غير متاح)
+        if message and message.reference:
+            resolved = message.reference.resolved
+            if resolved is not None and getattr(resolved, 'author', None) is not None:
+                if resolved.author.id == self.bot.user.id:
+                    return 'bot'
 
         # 2. التحقق من وجود منشن للبوت
         if self.bot_user_id and re.search(rf'<@!?{self.bot_user_id}>', text):
@@ -732,6 +738,10 @@ MAX_CONCURRENT_REQUESTS = 5
 RESPOND_TO_MENTIONS = True
 RESPOND_TO_REPLIES = True
 AUTO_CHAT_ENABLED = False
+# BUG 3 fix: تعريف الثابت لمنع NameError إذا فُعّل AUTO_CHAT_ENABLED مستقبلاً.
+# في الوقت الحالي AUTO_CHAT_ENABLED=False لذا هذا الفرع غير قابل للوصول،
+# لكن تعريفه يحافظ على السلوك الحالي ويمنع خطأ كامن.
+AUTO_CHAT_CHANNEL_ID = None
 
 WELCOME_ENABLED = True
 WELCOME_CHANNEL_ID = None
@@ -2085,8 +2095,8 @@ class ModerationSystem:
                 "user_id": user_id,
                 "username": None,
                 "display_name": None,
-                "first_seen": datetime.now(timezone.utc),  # تم التعديل: datetime بدلاً من isoformat
-                "last_seen": datetime.now(timezone.utc),   # تم التعديل: datetime بدلاً من isoformat
+                "first_seen": datetime.now(timezone.utc),
+                "last_seen": datetime.now(timezone.utc),
                 "interaction_count": 0,
                 "interests": [],
                 "preferences": {},
@@ -2115,27 +2125,42 @@ class ModerationSystem:
         recent_violations = []
         for h in history:
             try:
-                # محاولة تحويل النص إلى datetime إذا كان من نوع str
-                if isinstance(h.get("timestamp"), str):
-                    ts = datetime.fromisoformat(h["timestamp"].replace('+00:00', ''))
+                # BUG 2 fix: الحفاظ على tzinfo بدل حذفه، لتفادي مقارنة naive مع aware.
+                ts_raw = h.get("timestamp")
+                if isinstance(ts_raw, str):
+                    ts = datetime.fromisoformat(ts_raw)
+                    if ts.tzinfo is None:
+                        ts = ts.replace(tzinfo=timezone.utc)
+                elif isinstance(ts_raw, datetime):
+                    ts = ts_raw
+                    if ts.tzinfo is None:
+                        ts = ts.replace(tzinfo=timezone.utc)
                 else:
-                    ts = h["timestamp"]
+                    continue
                 if ts > week_ago:
                     recent_violations.append(h)
-            except:
+            except Exception:
                 pass
         count_recent = len(recent_violations)
 
         recent_minutes = []
         for h in history:
             try:
-                if isinstance(h.get("timestamp"), str):
-                    ts = datetime.fromisoformat(h["timestamp"].replace('+00:00', ''))
+                # BUG 2 fix (نفس المنطق في الحلقة الثانية).
+                ts_raw = h.get("timestamp")
+                if isinstance(ts_raw, str):
+                    ts = datetime.fromisoformat(ts_raw)
+                    if ts.tzinfo is None:
+                        ts = ts.replace(tzinfo=timezone.utc)
+                elif isinstance(ts_raw, datetime):
+                    ts = ts_raw
+                    if ts.tzinfo is None:
+                        ts = ts.replace(tzinfo=timezone.utc)
                 else:
-                    ts = h["timestamp"]
+                    continue
                 if (now - ts).total_seconds() < 600:
                     recent_minutes.append(h)
-            except:
+            except Exception:
                 pass
         recent_close = len(recent_minutes)
 
@@ -2169,8 +2194,11 @@ class ModerationSystem:
         target = None
         if message.mentions:
             target = message.mentions[0]
-        elif message.reference and message.reference.resolved:
-            target = message.reference.resolved.author
+        elif message.reference:
+            # BUG 5 fix: حماية DeletedReferencedMessage هنا أيضاً.
+            resolved = message.reference.resolved
+            if resolved is not None and getattr(resolved, 'author', None) is not None:
+                target = resolved.author
 
         if target and target.id == self.bot.user.id:
             target_flag = 1
@@ -2222,6 +2250,8 @@ class ModerationSystem:
         }
 
     async def apply_timeout(self, member: discord.Member, reason: str, duration_minutes: int) -> bool:
+        # BUG 1 fix: نبني الـ entry مرة واحدة ونضيفه إلى السجل مرة واحدة فقط في نهاية كل مسار.
+        # (سابقاً كان يُضاف مبدئياً ثم يُضاف مجدداً بعد التعديل → duplicate rows.)
         entry = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "reason": reason,
@@ -2229,7 +2259,6 @@ class ModerationSystem:
             "severity": 3,
             "executed": False
         }
-        await self._update_moderation_history(member.guild.id, member.id, entry)
 
         try:
             bot_member = member.guild.get_member(self.bot.user.id)
@@ -2378,6 +2407,9 @@ class ZaboorBot(commands.Bot):
         self._max_processed_ids = 1000
         self._processed_ids_lock = asyncio.Lock()
 
+        # BUG 7 fix: علامة لمنع تكرار التهيئة الثقيلة عند إعادة الاتصال (on_ready fires again on RESUME).
+        self._ready_done = False
+
         # نظام فاصل المحادثة (4 دقائق)
         self.separator_tasks: Dict[int, asyncio.Task] = {}  # channel_id -> task
         self.separator_sent: Dict[int, bool] = {}          # channel_id -> bool
@@ -2464,9 +2496,17 @@ class ZaboorBot(commands.Bot):
             logger.info(f"🔑 عدد مفاتيح OpenRouter المحملة: {len(self.ai_client.clients)}")
         activity = discord.Game(name="🎮 | /zaboor")
         await self.change_presence(activity=activity)
-        asyncio.create_task(self._update_server_context())
+
         self.mood_manager.set_bot_user_id(self.user.id)
         self.mood_manager.set_bot(self)
+
+        # BUG 7 fix: تهيئة الموارد الثقيلة مرة واحدة فقط (تمنع تسريب pool عند on_ready المتكرر).
+        if getattr(self, "_ready_done", False):
+            logger.info("♻️ on_ready fired again (reconnect); skipping heavy re-init.")
+            return
+        self._ready_done = True
+
+        asyncio.create_task(self._update_server_context())
 
         # تهيئة PostgreSQL (إذا كان DATABASE_URL موجوداً)
         try:
@@ -2488,7 +2528,7 @@ class ZaboorBot(commands.Bot):
         except Exception as e:
             logger.error(f"❌ Failed to initialize PostgreSQL: {e}. Falling back to JSON.")
 
-        # بدء مهمة مراقبة وإدارة الطوابير (اختيارية)
+        # بدء مهمة مراقبة وإدارة الطوابق (اختيارية)
         # لا حاجة لبدء عمال، لأنهم يبدأون عند الحاجة.
 
     # ============================================================
@@ -3006,7 +3046,8 @@ class ZaboorBot(commands.Bot):
         mention_pattern = re.compile(r'<#(\d+)>')
         for match in mention_pattern.finditer(text):
             mentioned_id = int(match.group(1))
-            if mentioned_id in self.channel_knowledge.channels_by_id:
+            # BUG 4 fix: channels_by_id مفاتيحه str، لذا نقارن بالنسخة النصية.
+            if str(mentioned_id) in self.channel_knowledge.channels_by_id:
                 continue
             else:
                 ch_info = self.channel_knowledge.get_channel_info(mentioned_id)
@@ -3532,10 +3573,13 @@ class ZaboorBot(commands.Bot):
 
         elif RESPOND_TO_REPLIES and message.reference:
             ref = message.reference
-            if ref.resolved and ref.resolved.author.id == self.user.id:
-                should_respond = True
-                user_message = content
-                reply_context = message
+            # BUG 5 fix: حماية من DeletedReferencedMessage (resolved ليس None لكن author غير متاح).
+            resolved = ref.resolved
+            if resolved is not None and getattr(resolved, 'author', None) is not None:
+                if resolved.author.id == self.user.id:
+                    should_respond = True
+                    user_message = content
+                    reply_context = message
 
         elif AUTO_CHAT_ENABLED and AUTO_CHAT_CHANNEL_ID:
             if message.channel.id == AUTO_CHAT_CHANNEL_ID:
