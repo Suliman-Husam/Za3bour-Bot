@@ -4,8 +4,9 @@
 """
 زعبور (Za3bour) – بوت Discord AI مع أنظمة شخصية، قواعد صارمة، تعديل، ووعي بالسيرفر.
 تم تطويره ليكون مساعداً ذكياً للسيرفر، بلهجة سورية ثابتة، ووعي كامل بالسيرفر.
-يدعم Groq API باستخدام موديل openai/gpt-oss-20b.
+يدعم Cloudflare Workers AI باستخدام موديل @cf/google/gemma-4-26b-a4b-it.
 مزود بنظام أمني لمنع تسريب معلومات القنوات الخاصة والإدارية.
+ونظام حماية ضد التخريب (Anti-Nuke / Anti-Raid).
 ونظام معرفة متكامل بالقنوات ووظائفها والفعاليات الحالية مع نظام مزاج ديناميكي وسياق محادثة.
 ونظام ذاكرة دائم للأعضاء (Persistent User Profiles) مع فصل بين السيرفرات، وربط ذكي مع معرفة السيرفر.
 """
@@ -47,13 +48,11 @@ load_dotenv()
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 
-# Groq Configuration (OpenAI-compatible API)
-GROQ_API_KEY = os.getenv("GROQ_API_KEY")
-GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
-GROQ_BASE_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1")
-GROQ_REQUEST_TIMEOUT = int(os.getenv("GROQ_REQUEST_TIMEOUT", "60"))
-# GROQ_APP_NAME: إعداد تعريفي داخلي فقط. لا يُرسَل كـ header.
-GROQ_APP_NAME = os.getenv("GROQ_APP_NAME", "Za3bour")
+# Cloudflare Workers AI Configuration (OpenAI-compatible API)
+CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID")
+CLOUDFLARE_AUTH_TOKEN = os.getenv("CLOUDFLARE_AUTH_TOKEN")
+CLOUDFLARE_MODEL = os.getenv("CLOUDFLARE_MODEL", "@cf/google/gemma-4-26b-a4b-it")
+CLOUDFLARE_REQUEST_TIMEOUT = int(os.getenv("CLOUDFLARE_REQUEST_TIMEOUT", "60"))
 
 # Concurrent Processing Settings
 ZABBOUR_QUEUE_SIZE = int(os.getenv("ZABBOUR_QUEUE_SIZE", "50"))
@@ -89,6 +88,38 @@ PERSONALITY_SETTINGS = {
 }
 
 # ============================================================
+# 3.1 إعدادات Anti-Nuke
+# ============================================================
+ANTI_NUKE_CONFIG = {
+    "channel_delete_limit": 3,
+    "channel_delete_window": 10,
+    "channel_create_limit": 5,
+    "channel_create_window": 10,
+    "role_delete_limit": 3,
+    "role_delete_window": 10,
+    "role_create_limit": 5,
+    "role_create_window": 10,
+    "ban_limit": 5,
+    "ban_window": 10,
+    "kick_limit": 5,
+    "kick_window": 10,
+    "permission_change_limit": 3,
+    "permission_change_window": 10,
+    "webhook_change_limit": 3,
+    "webhook_change_window": 10,
+    "bot_add_limit": 2,
+    "bot_add_window": 30,
+    "alert_cooldown": 30,
+}
+
+ANTI_NUKE_TRUSTED_USER_IDS = set()
+_trusted_env = os.getenv("ANTI_NUKE_TRUSTED_USER_IDS", "")
+for _tid in _trusted_env.split(","):
+    _tid = _tid.strip()
+    if _tid.isdigit():
+        ANTI_NUKE_TRUSTED_USER_IDS.add(int(_tid))
+
+# ============================================================
 # 4. نظام المزاج (MoodManager) – مُعاد بناؤه بالكامل
 # ============================================================
 class MoodManager:
@@ -106,7 +137,6 @@ class MoodManager:
     الحالات: normal, happy, sad, mad, excited, videogames, tired, sick, love
     """
 
-    # قوائم الكلمات مع الأوزان (تُستخدم في حساب الدرجات)
     WORD_LISTS = {
         "love": {
             "words": [
@@ -165,173 +195,102 @@ class MoodManager:
             "words": [
                 "ألعاب", "لعبة", "game", "games", "gaming", "play", "playing", "لعبت", "نلعب", "قيمز", "جيمنج", "جيمر"
             ],
-            "weight": 0.25  # سيتم رفعه عند وجود أسماء ألعاب محددة
+            "weight": 0.25
         }
     }
 
-    # قائمة الألعاب (تُضاف ديناميكياً من البوت)
     GAME_NAMES = []
-
-    # قائمة كلمات النفي
     NEGATION_WORDS = ["ما", "لا", "ليس", "ليست", "لست", "مافي", "مو", "مش"]
-
-    # كلمات مكثفة (تزيد الشدة)
     INTENSIFIERS = ["جداً", "كثير", "مرة", "جدا", "كتير", "شديدة", "شديد", "strongly", "very"]
 
     def __init__(self):
-        # الحالة الحالية
         self.current_mood = "normal"
         self.previous_mood = "normal"
         self.mood_started_at = time.time()
-        self.mood_expires_at = time.time() + 30  # صلاحية 30 ثانية (يمكن تجاوزها)
+        self.mood_expires_at = time.time() + 30
         self.mood_reason = "initial"
         self.mood_confidence = 0.0
-
-        # وقت آخر نشاط (للخمول)
         self.last_activity_time = time.time()
         self.last_mood_change_at = time.time()
-
-        # سجل الرسائل الأخيرة (للتحليل السياقي)
-        self.recent_messages = deque(maxlen=15)  # كل عنصر: (text, target, scores, mood, timestamp)
-
-        # عداد الإساءات المتكررة (لـ mad)
+        self.recent_messages = deque(maxlen=15)
         self.insult_count = 0
         self.insult_window_start = time.time()
-        self.insult_window = 300  # 5 دقائق
-
-        # مرجع للبوت (للوصول إلى common_games)
+        self.insult_window = 300
         self.bot = None
-
-        # BUG 6 fix: تهيئة bot_user_id افتراضياً لتجنب AttributeError إذا استُخدم قبل on_ready
         self.bot_user_id = None
 
     def set_bot(self, bot):
-        """ربط MoodManager بالبوت الرئيسي للوصول إلى common_games."""
         self.bot = bot
         if bot and hasattr(bot, 'common_games'):
             self.GAME_NAMES = bot.common_games
 
     def set_bot_user_id(self, user_id: int):
-        """تحديد معرف البوت (للكشف عن المنشن)."""
         self.bot_user_id = user_id
 
-    # ========== المرحلة 1: تطبيع النص ==========
     def _normalize_text(self, text: str) -> str:
-        """إزالة المنشنات، علامات الترقيم الزائدة، وتطبيع Unicode."""
-        # إزالة منشنات المستخدمين والبوت
         text = re.sub(r'<@!?\d+>', '', text)
-        # إزالة علامات الترقيم الزائدة (وليس كلها)
         text = re.sub(r'[؟!]{2,}', '؟', text)
         text = re.sub(r'[\.]{2,}', '.', text)
-        # تطبيع Unicode (تشكيل الأحرف)
         text = unicodedata.normalize('NFKC', text)
         return text.strip()
 
-    # ========== المرحلة 2: كشف الهدف ==========
     def _detect_target(self, text: str, message: Optional[discord.Message] = None) -> str:
-        """
-        تحديد من أو ما الذي تتحدث عنه الرسالة.
-        يعيد: 'bot', 'user', 'game', 'general'
-        """
-        # 1. التحقق من أن الرسالة هي رد على البوت
-        # BUG 5 fix: حماية من DeletedReferencedMessage (resolved ليس None لكن author غير متاح)
         if message and message.reference:
             resolved = message.reference.resolved
             if resolved is not None and getattr(resolved, 'author', None) is not None:
                 if resolved.author.id == self.bot.user.id:
                     return 'bot'
-
-        # 2. التحقق من وجود منشن للبوت
         if self.bot_user_id and re.search(rf'<@!?{self.bot_user_id}>', text):
             return 'bot'
-
-        # 3. التحقق من وجود اسم لعبة (من قائمة الألعاب)
         if self.bot and hasattr(self.bot, 'common_games'):
             for game in self.bot.common_games:
                 if game.lower() in text.lower():
                     return 'game'
-
-        # 4. التحقق من وجود منشن لأي مستخدم آخر
         if re.search(r'<@!?\d+>', text):
             return 'user'
-
-        # 5. البحث عن كلمة "بوت" أو "زعبور" في سياق الخطاب
         if re.search(r'\b(بوت|زعبور|Za3bour|za3bour)\b', text, re.IGNORECASE):
             return 'bot'
-
         return 'general'
 
-    # ========== المرحلة 3: كشف الموضوع ==========
     def _detect_topic(self, text: str) -> str:
-        """كشف الموضوع: 'gaming', 'tech', 'general'."""
         text_lower = text.lower()
-        # ألعاب
-        gaming_keywords = ["لعبة", "ألعاب", "gaming", "game", "games", "steam", "playstation", "xbox", "nintendo"]
-        for kw in gaming_keywords:
+        for kw in ["لعبة", "ألعاب", "gaming", "game", "games", "steam", "playstation", "xbox", "nintendo"]:
             if kw in text_lower:
                 return 'gaming'
-        # تقنية
-        tech_keywords = ["كمبيوتر", "معالج", "GPU", "CPU", "رام", "PC", "hardware", "تجميعة"]
-        for kw in tech_keywords:
+        for kw in ["كمبيوتر", "معالج", "GPU", "CPU", "رام", "PC", "hardware", "تجميعة"]:
             if kw in text_lower:
                 return 'tech'
-        # إذا كان هناك اسم لعبة من القائمة
         if self.bot and hasattr(self.bot, 'common_games'):
             for game in self.bot.common_games:
                 if game.lower() in text_lower:
                     return 'gaming'
         return 'general'
 
-    # ========== المرحلة 4: تحليل المشاعر وحساب الدرجات ==========
     def _compute_scores(self, text: str, target: str, topic: str) -> Dict[str, float]:
-        """
-        حساب درجات كل حالة (0-1) بناءً على النص والهدف والموضوع.
-        يعيد قاموساً يحتوي على: love, happy, sad, mad, excited, videogames, normal
-        """
         text_lower = text.lower()
-        scores = {
-            "love": 0.0,
-            "happy": 0.0,
-            "sad": 0.0,
-            "mad": 0.0,
-            "excited": 0.0,
-            "videogames": 0.0,
-            "normal": 0.1  # قيمة افتراضية صغيرة
-        }
-
-        # 1. حساب الدرجات من قوائم الكلمات
+        scores = {"love": 0.0, "happy": 0.0, "sad": 0.0, "mad": 0.0, "excited": 0.0, "videogames": 0.0, "normal": 0.1}
         for mood, data in self.WORD_LISTS.items():
             weight = data["weight"]
             total = 0.0
             for word in data["words"]:
                 if word in text_lower:
-                    # التحقق من النفي
                     neg_pattern = re.compile(rf'(ما|لا)\s*{re.escape(word)}')
                     if neg_pattern.search(text_lower):
-                        total += weight * 0.3  # نفي يقلل الوزن
+                        total += weight * 0.3
                     else:
                         total += weight
-            # تطبيع: الحد الأقصى للكلمات المتطابقة هو 5 (لتفادي التضخم)
             total = min(total, weight * 5)
             scores[mood] = total
-
-        # 2. إضافة أسماء الألعاب (ترفع videogames بشكل كبير)
         game_weight = 0.5
         if self.bot and hasattr(self.bot, 'common_games'):
             for game in self.bot.common_games:
                 if game.lower() in text_lower:
                     scores["videogames"] += game_weight
-        # كلمات الألعاب العامة سبق إضافتها في القائمة
-
-        # 3. تعديل حسب الموضوع
         if topic == 'gaming':
             scores["videogames"] += 0.3
         elif topic == 'tech':
             scores["excited"] += 0.3
-
-        # 4. تعديل حسب الهدف
         if target == 'bot':
-            # مضاعفة المشاعر الموجهة للبوت
             scores["love"] *= 1.5
             scores["happy"] *= 1.3
             scores["sad"] *= 1.4
@@ -339,339 +298,197 @@ class MoodManager:
         elif target == 'game':
             scores["videogames"] *= 1.3
         elif target == 'user':
-            # تخفيف المشاعر إذا كانت موجهة لشخص آخر
             scores["love"] *= 0.5
             scores["happy"] *= 0.6
             scores["sad"] *= 0.6
             scores["mad"] *= 0.6
-
-        # 5. معالجة النفي العام (يقلل المشاعر الإيجابية)
         for neg in self.NEGATION_WORDS:
             if neg in text_lower:
                 scores["love"] *= 0.7
                 scores["happy"] *= 0.7
-
-        # 6. معالجة التكرار داخل النص (يزيد الشدة)
-        # نبحث عن تكرار الكلمات المفتاحية
         for mood, data in self.WORD_LISTS.items():
             if mood in scores:
-                count = 0
-                for word in data["words"]:
-                    count += text_lower.count(word)
+                count = sum(text_lower.count(word) for word in data["words"])
                 if count > 1:
-                    scores[mood] += (count - 1) * 0.05  # زيادة بسيطة لكل تكرار
-
-        # 7. تطبيع الدرجات لتصبح بين 0 و 1 (بقسمة القيم القصوى المحتملة)
-        # الحد الأقصى التقريبي: weight*5 + تعديلات
+                    scores[mood] += (count - 1) * 0.05
         for mood in scores:
             max_possible = self.WORD_LISTS.get(mood, {}).get("weight", 0.3) * 6 + 0.5
             if max_possible > 0:
                 scores[mood] = min(1.0, scores[mood] / max_possible)
-
-        # 8. إضافة قيمة صغيرة جداً لـ normal إذا كانت كل الدرجات منخفضة
         if max(scores.values()) < 0.2:
             scores["normal"] = 0.3
-
         return scores
 
-    # ========== المرحلة 5: حساب الشدة ==========
     def _calculate_intensity(self, text: str) -> float:
-        """حساب شدة المشاعر بناءً على علامات التعجب والتكرار."""
         intensity = 1.0
-        # علامات التعجب
         exclamation_count = text.count('!') + text.count('؟')
         if exclamation_count > 1:
             intensity += min(0.4, exclamation_count * 0.1)
-        # كلمات مكثفة
         for word in self.INTENSIFIERS:
             if word in text.lower():
                 intensity += 0.1
-        # الحروف الكبيرة (في النص الإنجليزي)
         uppercase_ratio = sum(1 for c in text if c.isupper()) / max(1, len(text))
         if uppercase_ratio > 0.3:
             intensity += 0.2
         return min(2.0, intensity)
 
-    # ========== المرحلة 6: تحليل السياق والتاريخ ==========
     def _analyze_context(self, scores: Dict[str, float], target: str) -> Tuple[Dict[str, float], int]:
-        """
-        تحليل السياق (آخر 15 رسالة) لتحديد التكرار والتحولات.
-        يعيد (scores المعدلة, insult_count)
-        """
-        # نسخ الدرجات لتعديلها
         adjusted_scores = scores.copy()
-        insult_count = 0
-
-        # نأخذ آخر 5 رسائل ذات معنى (تم تحليلها)
         recent = list(self.recent_messages)
         if len(recent) == 0:
             return adjusted_scores, 0
-
-        # حساب عدد الإساءات في آخر 5 دقائق
         now = time.time()
-        insult_count = 0
-        for msg_text, msg_target, msg_scores, msg_mood, msg_time in recent:
-            if now - msg_time > self.insult_window:
-                continue
-            # إذا كانت الرسالة سلبية (sad/mad) وموجهة للبوت
-            if msg_target == 'bot' and (msg_mood in ['sad', 'mad'] or max(msg_scores.get('sad',0), msg_scores.get('mad',0)) > 0.5):
-                insult_count += 1
-
-        # إذا كان هناك تكرار للإساءة في آخر 3 رسائل، نرفع درجة mad
+        insult_count = sum(1 for msg_text, msg_target, msg_scores, msg_mood, msg_time in recent
+                           if now - msg_time <= self.insult_window and msg_target == 'bot'
+                           and (msg_mood in ['sad', 'mad'] or max(msg_scores.get('sad', 0), msg_scores.get('mad', 0)) > 0.5))
         if len(recent) >= 3:
             last_three = recent[-3:]
-            sad_mad_count = 0
-            for msg_text, msg_target, msg_scores, msg_mood, msg_time in last_three:
-                if msg_target == 'bot' and (msg_mood in ['sad', 'mad'] or max(msg_scores.get('sad',0), msg_scores.get('mad',0)) > 0.5):
-                    sad_mad_count += 1
+            sad_mad_count = sum(1 for _, msg_target, msg_scores, msg_mood, _ in last_three
+                                if msg_target == 'bot' and (msg_mood in ['sad', 'mad'] or max(msg_scores.get('sad', 0), msg_scores.get('mad', 0)) > 0.5))
             if sad_mad_count >= 2:
                 adjusted_scores['mad'] += 0.2
-
-        # إذا كان هناك تحول مفاجئ (مثل من love إلى insult)
         if len(recent) >= 2:
             prev_mood = recent[-1][3]
             curr_mood = max(scores, key=scores.get)
             if prev_mood in ['love', 'happy'] and curr_mood in ['sad', 'mad']:
-                adjusted_scores[curr_mood] += 0.15  # تعزيز التحول السلبي
-
+                adjusted_scores[curr_mood] += 0.15
         return adjusted_scores, insult_count
 
-    # ========== المرحلة 7: محرك القرار ==========
     def _decide_mood(self, scores: Dict[str, float], target: str, insult_count: int) -> Tuple[str, float, str]:
-        """
-        تحديد الحالة الجديدة بناءً على الدرجات والسياق.
-        يعيد: (mood, confidence, reason)
-        """
-        # 1. إذا كان عدد الإساءات >= 3 خلال 5 دقائق، نجبر على mad
         if insult_count >= 3:
             return "mad", 0.9, f"repeated insults ({insult_count} times in window)"
-
-        # 2. خذ أعلى درجة مع مراعاة الأولوية
         priority_order = ["mad", "love", "sad", "videogames", "excited", "happy", "tired", "sick", "normal"]
-        best_mood = "normal"
-        best_score = 0.0
+        best_mood, best_score = "normal", 0.0
         for mood in priority_order:
             score = scores.get(mood, 0.0)
             if score > best_score:
-                best_score = score
-                best_mood = mood
-
-        # 3. إذا كانت أعلى درجة منخفضة جداً (< 0.2) نختار normal
+                best_score, best_mood = score, mood
         if best_score < 0.2:
             return "normal", 0.0, "low scores, no strong signal"
-
-        # 4. تحديد الثقة (الفرق بين أعلى درجة وثاني أعلى درجة)
         sorted_scores = sorted(scores.items(), key=lambda x: x[1], reverse=True)
-        if len(sorted_scores) >= 2:
-            confidence = sorted_scores[0][1] - sorted_scores[1][1]
-            confidence = min(1.0, max(0.0, confidence * 2))  # تطبيع
-        else:
-            confidence = sorted_scores[0][1]
-
-        # 5. إذا كانت الدرجة منخفضة والثقة ضعيفة، نفضل normal
+        confidence = sorted_scores[0][1] - sorted_scores[1][1] if len(sorted_scores) >= 2 else sorted_scores[0][1]
+        confidence = min(1.0, max(0.0, confidence * 2))
         if best_score < 0.25 and confidence < 0.3:
             return "normal", confidence, "low confidence, staying normal"
+        return best_mood, confidence, f"detected {best_mood} with score {best_score:.2f}, confidence {confidence:.2f}"
 
-        # 6. سبب التغيير
-        reason = f"detected {best_mood} with score {best_score:.2f}, confidence {confidence:.2f}"
-
-        return best_mood, confidence, reason
-
-    # ========== المرحلة 8: تحديث الحالة ==========
     def update_from_text(self, text: str, is_moderation_violation: bool = False,
                          bot_user_id: int = None, message: discord.Message = None):
-        """
-        تحديث المزاج بناءً على تحليل النص.
-        هذه هي الواجهة الرئيسية التي يُناديها on_message.
-        """
         if bot_user_id:
             self.bot_user_id = bot_user_id
-
-        # 1. تطبيق نظام الخمول (قبل أي شيء)
         self._apply_idle_mood()
-
-        # 2. إذا كانت الرسالة فارغة أو إيموجي فقط، لا نغير المزاج
         if not text or self._is_emoji_only(text):
             self.last_activity_time = time.time()
             return
-
-        # 3. تطبيع النص
         normalized = self._normalize_text(text)
         if not normalized:
             self.last_activity_time = time.time()
             return
-
-        # 4. كشف الهدف والموضوع
         target = self._detect_target(normalized, message)
         topic = self._detect_topic(normalized)
-
-        # 5. حساب الدرجات
         scores = self._compute_scores(normalized, target, topic)
-
-        # 6. حساب الشدة
         intensity = self._calculate_intensity(normalized)
-        # تطبيق الشدة على الدرجات (تضاعف الفروق)
         for mood in scores:
             if mood != "normal":
                 scores[mood] = min(1.0, scores[mood] * intensity)
-
-        # 7. تحليل السياق والتاريخ
         adjusted_scores, insult_count = self._analyze_context(scores, target)
-
-        # 8. إذا كانت مخالفة تعديل، نرفع درجة mad
         if is_moderation_violation:
             adjusted_scores['mad'] = min(1.0, adjusted_scores.get('mad', 0) + 0.3)
-
-        # 9. محرك القرار
         new_mood, confidence, reason = self._decide_mood(adjusted_scores, target, insult_count)
-
-        # 10. مقارنة مع الحالة الحالية (مع مراعاة الأولوية والصلاحية)
         current_mood = self.current_mood
         now = time.time()
-
-        # إذا كانت الحالة الجديدة هي normal ونفس الحالة الحالية، لا تغيير
         if new_mood == current_mood:
             self.last_activity_time = now
             self._update_recent_messages(normalized, target, scores, current_mood)
             return
-
-        # شروط الانتقال:
         can_transition = False
         transition_reason = ""
-
-        # أ- إذا كانت الثقة عالية جداً (> 0.8)
         if confidence > 0.8:
             can_transition = True
             transition_reason = "high confidence"
-
-        # ب- إذا كانت الدرجة الجديدة أكبر من درجة الحالية بنسبة 20% على الأقل
         else:
             current_score = adjusted_scores.get(current_mood, 0.0)
             new_score = adjusted_scores.get(new_mood, 0.0)
             if new_score > current_score * 1.2 and new_score > 0.2:
                 can_transition = True
                 transition_reason = f"higher score ({new_score:.2f} > {current_score:.2f})"
-
-        # ج- إذا كانت الحالة الجديدة لها أولوية أعلى (مثل mad > love) ودرجتها > 0.5
         if not can_transition:
-            priority = {
-                "mad": 10, "love": 9, "sad": 8, "videogames": 7,
-                "excited": 6, "happy": 5, "tired": 4, "sick": 3, "normal": 2
-            }
+            priority = {"mad": 10, "love": 9, "sad": 8, "videogames": 7, "excited": 6, "happy": 5, "tired": 4, "sick": 3, "normal": 2}
             if priority.get(new_mood, 0) > priority.get(current_mood, 0) and adjusted_scores.get(new_mood, 0) > 0.5:
                 can_transition = True
                 transition_reason = "higher priority"
-
-        # د- إذا انتهت صلاحية الحالة الحالية
         if not can_transition and now >= self.mood_expires_at:
             can_transition = True
             transition_reason = "mood expired"
-
-        # هـ- إذا كان التكرار السلبي عالياً (insult_count >= 2) والحالة الجديدة mad
         if not can_transition and insult_count >= 2 and new_mood == "mad":
             can_transition = True
             transition_reason = "repeated insults"
-
-        # إذا لم يتحقق أي شرط، نبقى على الحالة الحالية
         if not can_transition:
             self.last_activity_time = now
             self._update_recent_messages(normalized, target, scores, current_mood)
             return
-
-        # تنفيذ الانتقال
         self.previous_mood = current_mood
         self.current_mood = new_mood
         self.mood_started_at = now
-        self.mood_expires_at = now + 30  # صلاحية 30 ثانية
+        self.mood_expires_at = now + 30
         self.mood_reason = f"{reason} ({transition_reason})"
         self.mood_confidence = confidence
         self.last_mood_change_at = now
         self.last_activity_time = now
-
-        # تحديث عداد الإساءات إذا كانت الحالة sad أو mad وموجهة للبوت
         if new_mood in ['sad', 'mad'] and target == 'bot':
             if now - self.insult_window_start > self.insult_window:
                 self.insult_count = 0
                 self.insult_window_start = now
             self.insult_count += 1
-        else:
-            # إذا تغير المزاج إلى إيجابي، نعيد تعيين عداد الإساءات
-            if new_mood in ['happy', 'love']:
-                self.insult_count = 0
-
-        # تسجيل التغيير
+        elif new_mood in ['happy', 'love']:
+            self.insult_count = 0
         logger.info(f"[MOOD] Changed from {current_mood} to {new_mood} (confidence: {confidence:.2f}, reason: {self.mood_reason})")
-
-        # تحديث قائمة الرسائل الأخيرة
         self._update_recent_messages(normalized, target, scores, new_mood)
 
     def _update_recent_messages(self, text: str, target: str, scores: Dict[str, float], mood: str):
-        """إضافة الرسالة إلى سجل السياق."""
         self.recent_messages.append((text, target, scores.copy(), mood, time.time()))
 
     def _apply_idle_mood(self):
-        """تطبيق حالات الخمول بناءً على وقت آخر نشاط."""
         now = time.time()
         idle_seconds = now - self.last_activity_time
-
-        # إذا مرت ساعة أو أكثر → normal
-        if idle_seconds >= 3600:
-            if self.current_mood not in ["normal", "tired"]:
-                self.current_mood = "normal"
-                self.mood_started_at = now
-                self.mood_expires_at = now + 30
-                self.mood_reason = "inactivity_1h"
-                self.mood_confidence = 1.0
-                self.last_mood_change_at = now
-                logger.info(f"[MOOD] Idle 1h → normal")
-        # إذا مرت ساعتان أو أكثر → tired
-        if idle_seconds >= 7200:
-            if self.current_mood != "tired":
-                self.current_mood = "tired"
-                self.mood_started_at = now
-                self.mood_expires_at = now + 30
-                self.mood_reason = "inactivity_2h"
-                self.mood_confidence = 1.0
-                self.last_mood_change_at = now
-                logger.info(f"[MOOD] Idle 2h → tired")
+        if idle_seconds >= 3600 and self.current_mood not in ["normal", "tired"]:
+            self.current_mood = "normal"
+            self.mood_started_at = now
+            self.mood_expires_at = now + 30
+            self.mood_reason = "inactivity_1h"
+            self.mood_confidence = 1.0
+            self.last_mood_change_at = now
+            logger.info(f"[MOOD] Idle 1h → normal")
+        if idle_seconds >= 7200 and self.current_mood != "tired":
+            self.current_mood = "tired"
+            self.mood_started_at = now
+            self.mood_expires_at = now + 30
+            self.mood_reason = "inactivity_2h"
+            self.mood_confidence = 1.0
+            self.last_mood_change_at = now
+            logger.info(f"[MOOD] Idle 2h → tired")
 
     def _is_emoji_only(self, text: str) -> bool:
-        """تحديد ما إذا كانت الرسالة تحتوي على إيموجي فقط (بدون نصوص)."""
         if not text:
             return True
-        custom_emoji_pattern = re.compile(r'<a?:\w+:\d+>')
-        stripped = custom_emoji_pattern.sub('', text).strip()
+        stripped = re.sub(r'<a?:\w+:\d+>', '', text).strip()
         if not stripped:
             return True
-        # التحقق من أن جميع الأحرف المتبقية هي إيموجي
         for char in stripped:
             if char.isspace():
                 continue
-            cat = unicodedata.category(char)
-            if cat not in ('So', 'Sm', 'Sk', 'Sc', 'Cn'):
+            if unicodedata.category(char) not in ('So', 'Sm', 'Sk', 'Sc', 'Cn'):
                 return False
         return True
 
-    # ========== واجهات الاستعلام ==========
     def get_mood_label(self) -> str:
         return self.current_mood
 
     def get_mood_emoji(self) -> str:
-        emojis = {
-            "mad": "😠",
-            "happy": "😊",
-            "sad": "😢",
-            "excited": "🔥",
-            "videogames": "🎮",
-            "tired": "😴",
-            "sick": "🤒",
-            "love": "❤️",
-            "normal": "😐"
-        }
-        return emojis.get(self.current_mood, "😐")
+        return {"mad": "😠", "happy": "😊", "sad": "😢", "excited": "🔥", "videogames": "🎮", "tired": "😴", "sick": "🤒", "love": "❤️", "normal": "😐"}.get(self.current_mood, "😐")
 
     def get_mood_instruction(self) -> str:
-        instructions = {
+        return {
             "mad": "كن منزعجاً وساخراً، لكن لا تتجاوز حدود الاحترام. استخدم نبرة غاضبة قليلاً.",
             "happy": "كن مرحاً وإيجابياً، استخدم الإيموجي 😂😄، أظهر حماساً معتدلاً.",
             "sad": "كن هادئاً وحزيناً بعض الشيء، تجنب الفكاهة، استخدم نبرة متعاطفة.",
@@ -681,49 +498,26 @@ class MoodManager:
             "sick": "كن ضعيفاً قليلاً، اعتذر عن أي تقصير، استخدم نبرة متعبة.",
             "love": "كن ودوداً ولطيفاً جداً، استخدم تعابير عاطفية خفيفة، ابتسم في ردودك.",
             "normal": "كن طبيعياً ومعتدلاً، وازن بين الفكاهة والجدية."
-        }
-        return instructions.get(self.current_mood, instructions["normal"])
+        }.get(self.current_mood, "كن طبيعياً ومعتدلاً، وازن بين الفكاهة والجدية.")
 
     def get_mood_image_path(self) -> Optional[str]:
-        mood_map = {
-            "mad": "mood/mad.png",
-            "happy": "mood/happy.png",
-            "sad": "mood/sad.png",
-            "excited": "mood/exited.png",   # اسم الملف "exited" كما هو موجود في المشروع
-            "videogames": "mood/videogames.png",
-            "tired": "mood/tired.png",
-            "sick": "mood/sick.png",
-            "love": "mood/love.png",
-            "normal": "mood/normal.png"
-        }
-        path = mood_map.get(self.current_mood)
-        if path and os.path.exists(path):
-            return path
-        return None
+        path = {"mad": "mood/mad.png", "happy": "mood/happy.png", "sad": "mood/sad.png", "excited": "mood/exited.png", "videogames": "mood/videogames.png", "tired": "mood/tired.png", "sick": "mood/sick.png", "love": "mood/love.png", "normal": "mood/normal.png"}.get(self.current_mood)
+        return path if path and os.path.exists(path) else None
 
 
 # ============================================================
 # 4.1 دالة مساعدة للكشف عن الإيموجي فقط
 # ============================================================
 def is_emoji_only(text: str) -> bool:
-    """
-    ترجع True إذا كانت الرسالة تحتوي فقط على إيموجي (Unicode أو مخصص) ولا تحتوي على نصوص.
-    """
     if not text:
         return True
-
-    # إزالة الإيموجي المخصص (Discord custom emoji) مثل <:name:123> و <a:name:123>
-    custom_emoji_pattern = re.compile(r'<a?:\w+:\d+>')
-    stripped = custom_emoji_pattern.sub('', text).strip()
+    stripped = re.sub(r'<a?:\w+:\d+>', '', text).strip()
     if not stripped:
         return True
-
-    # تحليل النص المتبقي: إذا كان يحتوي على أي حرف ليس إيموجي أو مسافة
     for char in stripped:
         if char.isspace():
             continue
-        cat = unicodedata.category(char)
-        if cat not in ('So', 'Sm', 'Sk', 'Sc', 'Cn'):
+        if unicodedata.category(char) not in ('So', 'Sm', 'Sk', 'Sc', 'Cn'):
             return False
     return True
 
@@ -735,20 +529,14 @@ MAX_HISTORY_MESSAGES = 20
 USER_COOLDOWN = 3
 AI_CHAT_COOLDOWN = 3
 MAX_CONCURRENT_REQUESTS = 5
-
 RESPOND_TO_MENTIONS = True
 RESPOND_TO_REPLIES = True
 AUTO_CHAT_ENABLED = False
-# BUG 3 fix: تعريف الثابت لمنع NameError إذا فُعّل AUTO_CHAT_ENABLED مستقبلاً.
-# في الوقت الحالي AUTO_CHAT_ENABLED=False لذا هذا الفرع غير قابل للوصول،
-# لكن تعريفه يحافظ على السلوك الحالي ويمنع خطأ كامن.
 AUTO_CHAT_CHANNEL_ID = None
-
 WELCOME_ENABLED = True
 WELCOME_CHANNEL_ID = None
-
 MODERATION_ENABLED = True
-TIMEOUT_DURATION_MINUTES = 20  # default, سيتم حسابه ديناميكياً
+TIMEOUT_DURATION_MINUTES = 20
 MODERATION_LOG_CHANNEL_ID = None
 
 # ============================================================
@@ -771,6 +559,7 @@ USER_PROFILES_FILE = "user_profiles.json"
 MODERATION_LOG_FILE = "moderation_log.json"
 PRIVATE_CHANNELS_FILE = "private_channels.txt"
 CHANNEL_KNOWLEDGE_FILE = "channel_knowledge.json"
+ANTI_NUKE_LOG_FILE = "anti_nuke_log.json"
 
 def load_config() -> dict:
     if not os.path.exists(CONFIG_FILE):
@@ -823,6 +612,23 @@ def save_moderation_log(log: list) -> None:
     except Exception as e:
         logger.error(f"Failed to save moderation log: {e}")
 
+def load_anti_nuke_log() -> list:
+    if not os.path.exists(ANTI_NUKE_LOG_FILE):
+        return []
+    try:
+        with open(ANTI_NUKE_LOG_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception as e:
+        logger.error(f"Failed to load anti-nuke log: {e}")
+        return []
+
+def save_anti_nuke_log(log: list) -> None:
+    try:
+        with open(ANTI_NUKE_LOG_FILE, "w", encoding="utf-8") as f:
+            json.dump(log, f, indent=4, ensure_ascii=False)
+    except Exception as e:
+        logger.error(f"Failed to save anti-nuke log: {e}")
+
 # ============================================================
 # 8. نظام أمن القنوات الخاصة (SecurityManager)
 # ============================================================
@@ -836,7 +642,6 @@ class SecurityManager:
         if not os.path.exists(PRIVATE_CHANNELS_FILE):
             self._create_default_file()
             return
-
         try:
             with open(PRIVATE_CHANNELS_FILE, "r", encoding="utf-8") as f:
                 lines = f.readlines()
@@ -844,12 +649,9 @@ class SecurityManager:
             logger.error(f"Failed to read {PRIVATE_CHANNELS_FILE}: {e}")
             self._create_default_file()
             return
-
         current_guild = None
         current_channel = None
 
-        # P1 fix: helper داخلي لالتزام حفظ الـ channel السابق قبل بدء channel جديد
-        # أو قبل الانتقال إلى guild آخر أو عند نهاية الملف. يحافظ على format الملف كما هو.
         def _commit_current_channel():
             if current_channel is not None and current_guild is not None and 'id' in current_channel:
                 channel_id = current_channel['id']
@@ -862,43 +664,32 @@ class SecurityManager:
             line = line.strip()
             if not line or line.startswith('#'):
                 continue
-
             guild_match = re.match(r'^\[GUILD:\s*(\d+)\]$', line)
             if guild_match:
-                # P1 fix: احفظ الـ channel السابق (إن وُجد) قبل تغيير الـ guild.
                 _commit_current_channel()
                 current_guild = int(guild_match.group(1))
                 if current_guild not in self.private_channels:
                     self.private_channels[current_guild] = {}
                 current_channel = None
                 continue
-
             if line.startswith('CHANNEL:'):
-                # P1 fix: احفظ الـ channel السابق (إن وُجد) قبل بدء channel جديد.
                 _commit_current_channel()
                 current_channel = {}
                 continue
-
             if current_channel is not None and current_guild is not None:
                 id_match = re.match(r'^ID\s*=\s*(\d+)$', line)
                 if id_match:
-                    channel_id = int(id_match.group(1))
-                    current_channel['id'] = channel_id
+                    current_channel['id'] = int(id_match.group(1))
                     continue
-
                 type_match = re.match(r'^TYPE\s*=\s*(\w+)$', line)
                 if type_match:
                     current_channel['type'] = type_match.group(1).upper()
                     continue
-
                 level_match = re.match(r'^LEVEL\s*=\s*(\w+)$', line)
                 if level_match:
                     current_channel['level'] = level_match.group(1).upper()
                     continue
-
-        # P1 fix: احفظ آخر channel في الملف.
         _commit_current_channel()
-
         logger.info(f"✅ تم تحميل {sum(len(v) for v in self.private_channels.values())} قناة خاصة من {PRIVATE_CHANNELS_FILE}")
 
     def _create_default_file(self):
@@ -912,20 +703,6 @@ class SecurityManager:
 # ID=CHANNEL_ID
 # TYPE=PRIVATE   # أو ADMIN أو MODERATION
 # LEVEL=STRICT   # أو NORMAL
-#
-# مثال:
-# [GUILD: 123456789012345678]
-# CHANNEL:
-# ID=987654321098765432
-# TYPE=ADMIN
-# LEVEL=STRICT
-# CHANNEL:
-# ID=111111111111111111
-# TYPE=MODERATION
-# LEVEL=NORMAL
-#
-# يمكن إضافة عدة قنوات لكل سيرفر.
-# عند التعديل، أعد تشغيل البوت أو استخدم الأمر /zaboor security-reload (إذا تم تفعيله).
 # ============================================
 """
         try:
@@ -953,8 +730,6 @@ class SecurityManager:
 # 9. نظام معرفة القنوات (ChannelKnowledgeManager) - مُحسَّن بشكل كبير
 # ============================================================
 class ChannelKnowledgeManager:
-    """مدير معرفة القنوات ووظائفها والفعاليات مع بحث دلالي متقدم وربط معلومات."""
-
     def __init__(self):
         self.data = {}
         self.channels_by_id = {}
@@ -963,15 +738,13 @@ class ChannelKnowledgeManager:
         self.blz_shop_status = "enabled"
         self.current_event = {}
         self.roles = {}
-        # فهارس دلالية
-        self.keyword_index = {}       # keyword -> list of channel ids
-        self.question_index = {}      # phrase -> channel id (or list)
-        self.purpose_index = {}       # purpose keyword -> channel ids
-        self.category_index = {}      # category -> list of channel ids
-        self.problem_index = {}       # problem keyword -> channel ids (for problem solving)
-        # فهارس العلاقات
-        self.event_channels = {}      # event_name -> list of channel ids (event, vote, movie, role)
-        self.role_channels = {}       # role_name -> list of channel ids
+        self.keyword_index = {}
+        self.question_index = {}
+        self.purpose_index = {}
+        self.category_index = {}
+        self.problem_index = {}
+        self.event_channels = {}
+        self.role_channels = {}
         self.load_from_file()
 
     def load_from_file(self):
@@ -986,11 +759,9 @@ class ChannelKnowledgeManager:
         self.problem_index.clear()
         self.event_channels.clear()
         self.role_channels.clear()
-
         if not os.path.exists(CHANNEL_KNOWLEDGE_FILE):
             self._create_default_file()
             return
-
         try:
             with open(CHANNEL_KNOWLEDGE_FILE, "r", encoding="utf-8") as f:
                 content = f.read()
@@ -999,7 +770,6 @@ class ChannelKnowledgeManager:
             logger.error(f"Failed to read {CHANNEL_KNOWLEDGE_FILE}: {e}")
             self._create_default_file()
             return
-
         channels = self.data.get("channels", [])
         for ch in channels:
             ch_id = ch.get("id")
@@ -1008,7 +778,6 @@ class ChannelKnowledgeManager:
                 self.channels_by_id[str(ch_id)] = ch
             if ch_name:
                 self.channels_by_name[ch_name.lower()] = ch
-
         for ch in channels:
             category = ch.get("category", "Uncategorized")
             if category not in self.categories:
@@ -1018,13 +787,10 @@ class ChannelKnowledgeManager:
                 self.category_index[category] = []
             if ch.get("id"):
                 self.category_index[category].append(str(ch["id"]))
-
         self.blz_shop_status = self.data.get("blz_shop_status", "enabled")
         self.current_event = self.data.get("current_event", {})
         if "enabled" not in self.current_event and self.current_event.get("name"):
             self.current_event["enabled"] = True
-
-        # بناء فهارس العلاقات من current_event
         if self.current_event.get("enabled"):
             event_name = self.current_event.get("name", "").lower()
             if event_name not in self.event_channels:
@@ -1039,9 +805,7 @@ class ChannelKnowledgeManager:
                 for ch_id in self.event_channels[event_name]:
                     if ch_id not in self.keyword_index[event_name]:
                         self.keyword_index[event_name].append(ch_id)
-
         self.roles = self.data.get("roles", {})
-        # فهرسة الرتب
         for role_name, role_info in self.roles.items():
             role_id = role_info.get("id")
             if role_id:
@@ -1052,16 +816,13 @@ class ChannelKnowledgeManager:
                         ch_id = ch.get("id")
                         if ch_id:
                             self.role_channels[role_name].append(ch_id)
-
         self._build_indexes()
-
         total_channels = len(channels)
         logger.info(f"✅ تم تحميل بيانات {total_channels} قناة من {CHANNEL_KNOWLEDGE_FILE} مع فهارس دلالية متقدمة وعلاقات")
 
     def _build_indexes(self):
         for ch in self.channels_by_id.values():
             ch_id = str(ch.get("id"))
-            # كلمات مفتاحية
             keywords = ch.get("keywords", [])
             if isinstance(keywords, str):
                 keywords = [kw.strip() for kw in keywords.split(',') if kw.strip()]
@@ -1071,8 +832,6 @@ class ChannelKnowledgeManager:
                     self.keyword_index[kw_lower] = []
                 if ch_id not in self.keyword_index[kw_lower]:
                     self.keyword_index[kw_lower].append(ch_id)
-
-            # أسئلة مرتبطة
             related_questions = ch.get("related_questions", [])
             if isinstance(related_questions, str):
                 related_questions = [q.strip() for q in related_questions.split('\n') if q.strip()]
@@ -1082,8 +841,6 @@ class ChannelKnowledgeManager:
                     self.question_index[q_lower] = []
                 if ch_id not in self.question_index[q_lower]:
                     self.question_index[q_lower].append(ch_id)
-
-            # الغرض (purpose)
             purpose = ch.get("purpose", "")
             if purpose:
                 purpose_words = re.findall(r'\b[\wء-ي]+\b', purpose.lower())
@@ -1093,8 +850,6 @@ class ChannelKnowledgeManager:
                             self.purpose_index[word] = []
                         if ch_id not in self.purpose_index[word]:
                             self.purpose_index[word].append(ch_id)
-
-            # المشاكل (problems)
             problems = ch.get("problems", [])
             if isinstance(problems, str):
                 problems = [p.strip() for p in problems.split('\n') if p.strip()]
@@ -1106,8 +861,6 @@ class ChannelKnowledgeManager:
                             self.problem_index[word] = []
                         if ch_id not in self.problem_index[word]:
                             self.problem_index[word].append(ch_id)
-
-            # اسم القناة
             ch_name = ch.get("name", "")
             if ch_name:
                 name_lower = ch_name.lower()
@@ -1115,8 +868,6 @@ class ChannelKnowledgeManager:
                     self.keyword_index[name_lower] = []
                 if ch_id not in self.keyword_index[name_lower]:
                     self.keyword_index[name_lower].append(ch_id)
-
-            # وصف القناة
             description = ch.get("description", "")
             if description:
                 desc_words = re.findall(r'\b[\wء-ي]+\b', description.lower())
@@ -1155,9 +906,7 @@ class ChannelKnowledgeManager:
                     "access": "يسمح بالدخول إلى Movie Night channels"
                 }
             },
-            "channels": [
-                # ... باقي القنوات
-            ]
+            "channels": []
         }
         try:
             with open(CHANNEL_KNOWLEDGE_FILE, "w", encoding="utf-8") as f:
@@ -1175,7 +924,6 @@ class ChannelKnowledgeManager:
     def get_all_channels_grouped(self, guild_id: int, security_manager: SecurityManager) -> Dict[str, List[dict]]:
         result = {}
         private_ids = security_manager.get_private_channel_ids(guild_id)
-
         for category, channels in self.categories.items():
             public_channels = []
             for ch in channels:
@@ -1185,7 +933,6 @@ class ChannelKnowledgeManager:
                 public_channels.append(ch)
             if public_channels:
                 result[category] = public_channels
-
         return result
 
     def get_blz_shop_status(self) -> str:
@@ -1204,7 +951,6 @@ class ChannelKnowledgeManager:
         roles = self.roles
         if not roles:
             return "لا توجد رتب مسجلة حالياً."
-
         lines = ["📋 **قائمة الرتب المتاحة في السيرفر:**\n"]
         for key, role in roles.items():
             role_id = role.get("id")
@@ -1219,30 +965,24 @@ class ChannelKnowledgeManager:
     def search_channels(self, query: str, guild_id: int, security_manager: SecurityManager, limit: int = 5) -> List[dict]:
         query_lower = query.lower()
         scores = {}
-
         for keyword, channel_ids in self.keyword_index.items():
             if keyword in query_lower:
                 for ch_id in channel_ids:
                     scores[ch_id] = scores.get(ch_id, 0) + 2
-
         for question, channel_ids in self.question_index.items():
             if question in query_lower or query_lower in question:
                 for ch_id in channel_ids:
                     scores[ch_id] = scores.get(ch_id, 0) + 3
-
         for word, channel_ids in self.purpose_index.items():
             if word in query_lower:
                 for ch_id in channel_ids:
                     scores[ch_id] = scores.get(ch_id, 0) + 2
-
         for ch in self.channels_by_id.values():
             ch_name = ch.get('name', '').lower()
             if ch_name and ch_name in query_lower:
                 ch_id = str(ch.get('id'))
                 scores[ch_id] = scores.get(ch_id, 0) + 1
-
         private_ids = security_manager.get_private_channel_ids(guild_id)
-
         sorted_channels = sorted(scores.items(), key=lambda x: x[1], reverse=True)
         results = []
         seen_ids = set()
@@ -1255,7 +995,6 @@ class ChannelKnowledgeManager:
             if ch_info:
                 results.append(ch_info)
                 seen_ids.add(ch_id)
-
         return results
 
     def is_event_query(self, query: str) -> bool:
@@ -1270,7 +1009,6 @@ class ChannelKnowledgeManager:
         event = self.current_event
         if not event.get("enabled", False) or not event.get("name"):
             return ""
-
         lines = []
         lines.append("🎬 **الفعالية الحالية:**")
         lines.append(f"  📌 الاسم: {event.get('name')}")
@@ -1341,7 +1079,6 @@ class ChannelKnowledgeManager:
         grouped = self.get_all_channels_grouped(guild_id, security_manager)
         if not grouped:
             return "لا توجد معلومات كافية عن السيرفر."
-
         lines = ["🎮 **دليل سريع لـ Blade X**\n"]
         for category, channels in grouped.items():
             lines.append(f"**{category}**")
@@ -1778,28 +1515,31 @@ class ConversationMemory:
         self.context.clear()
 
 # ============================================================
-# 13. عميل Groq (OpenAI-compatible)
+# 13. عميل Cloudflare Workers AI (OpenAI-compatible)
 # ============================================================
-class GroqClient:
+class CloudflareAIClient:
     """
-    عميل Groq باستخدام OpenAI-compatible API.
-    مفتاح واحد، موديل واحد. أي فشل يُعيد None (نفس سلوك OpenRouter السابق).
+    عميل Cloudflare Workers AI باستخدام OpenAI-compatible API.
+    مفتاح واحد، موديل واحد. أي فشل يُعيد None (نفس سلوك Groq السابق).
     """
 
     def __init__(self):
-        self.api_key = os.getenv("GROQ_API_KEY")
-        if not self.api_key or not self.api_key.strip():
-            logger.error("❌ GROQ_API_KEY غير موجود. البوت لن يستطيع استخدام AI.")
+        if not CLOUDFLARE_ACCOUNT_ID or not CLOUDFLARE_AUTH_TOKEN:
+            logger.error("❌ CLOUDFLARE_ACCOUNT_ID أو CLOUDFLARE_AUTH_TOKEN غير موجود. البوت لن يستطيع استخدام AI.")
             self.client = None
             return
 
+        base_url = (
+            f"https://api.cloudflare.com/client/v4/accounts/"
+            f"{CLOUDFLARE_ACCOUNT_ID}/ai/v1"
+        )
         self.client = AsyncOpenAI(
-            api_key=self.api_key,
-            base_url=GROQ_BASE_URL,
-            timeout=GROQ_REQUEST_TIMEOUT,
+            api_key=CLOUDFLARE_AUTH_TOKEN,
+            base_url=base_url,
+            timeout=CLOUDFLARE_REQUEST_TIMEOUT,
             max_retries=0,
         )
-        logger.info(f"✅ تم تهيئة عميل Groq (model: {GROQ_MODEL})")
+        logger.info(f"✅ تم تهيئة عميل Cloudflare AI (model: {CLOUDFLARE_MODEL})")
 
     def _format_conversation_history(self, history: List[Dict[str, str]]) -> List[Dict[str, str]]:
         formatted = []
@@ -1824,19 +1564,18 @@ class GroqClient:
         max_tokens: int = 800,
     ) -> Optional[str]:
         if not self.client:
-            logger.error("❌ Groq client غير مهيأ (لا يوجد API key).")
+            logger.error("❌ Cloudflare AI client غير مهيأ (لا يوجد API key).")
             return None
 
         formatted_history = self._format_conversation_history(conversation_history)
-
         messages = [{"role": "system", "content": system_prompt}]
         messages.extend(formatted_history)
         messages.append({"role": "user", "content": user_message})
 
         try:
-            logger.info("🔄 إرسال طلب إلى Groq...")
+            logger.info("🔄 إرسال طلب إلى Cloudflare AI...")
             response = await self.client.chat.completions.create(
-                model=GROQ_MODEL,
+                model=CLOUDFLARE_MODEL,
                 messages=messages,
                 temperature=temperature,
                 max_tokens=max_tokens,
@@ -1848,18 +1587,17 @@ class GroqClient:
                     content = response.choices[0].message.content
 
             if content is not None and isinstance(content, str) and content.strip():
-                logger.info("✅ Groq ردّ بنجاح.")
+                logger.info("✅ Cloudflare AI ردّ بنجاح.")
                 return content.strip()
             else:
-                logger.warning("⚠️ Groq أعاد محتوى فارغاً.")
+                logger.warning("⚠️ Cloudflare AI أعاد محتوى فارغاً.")
                 return None
 
         except asyncio.TimeoutError:
-            logger.error("⏱️ Groq انتهى وقت الانتظار (Timeout).")
+            logger.error("⏱️ Cloudflare AI انتهى وقت الانتظار (Timeout).")
             return None
 
         except Exception as e:
-            # تسجيل آمن: فقط status code ونوع الاستثناء. لا نطبع e نفسه لأنه قد يحتوي على معلومات حساسة.
             status_code = None
             if hasattr(e, 'status_code'):
                 status_code = e.status_code
@@ -1873,10 +1611,213 @@ class GroqClient:
                 status_code = 403
 
             logger.error(
-                f"❌ Groq request failed (status={status_code if status_code is not None else 'unknown'}, "
+                f"❌ Cloudflare AI request failed "
+                f"(status={status_code if status_code is not None else 'unknown'}, "
                 f"type={type(e).__name__})."
             )
             return None
+
+# ============================================================
+# 13.1 نظام الحماية ضد التخريب (AntiNukeSystem)
+# ============================================================
+class AntiNukeSystem:
+    """
+    نظام حماية ضد التخريب (Anti-Nuke / Anti-Raid).
+    يراقب: حذف/إنشاء القنوات، حذف/إنشاء الرتب، Ban/Kick الجماعي، تغييرات الصلاحيات.
+    يستخدم sliding windows + audit logs لتحديد المنفذ.
+    لا ينفذ Ban/Kick تلقائي — فقط Alert + Logging + محاولة إزالة صلاحيات خطيرة.
+    """
+
+    def __init__(self, bot):
+        self.bot = bot
+        self._action_history: Dict[int, Dict[str, deque]] = {}
+        self._alert_cooldown: Dict[int, Dict[str, float]] = {}
+        self._lock = asyncio.Lock()
+
+    def _get_guild_history(self, guild_id: int) -> Dict[str, deque]:
+        if guild_id not in self._action_history:
+            self._action_history[guild_id] = defaultdict(lambda: deque(maxlen=50))
+        return self._action_history[guild_id]
+
+    def _check_limit(self, guild_id: int, action: str, limit: int, window: int) -> bool:
+        history = self._get_guild_history(guild_id)[action]
+        now = time.time()
+        while history and now - history[0] > window:
+            history.popleft()
+        history.append(now)
+        return len(history) > limit
+
+    async def _get_audit_executor(self, guild: discord.Guild, action: discord.AuditLogAction,
+                                  target_id: int = None) -> Optional[discord.Member]:
+        try:
+            async for entry in guild.audit_logs(limit=5, action=action):
+                if target_id is None or (entry.target and getattr(entry.target, 'id', None) == target_id):
+                    return entry.user
+        except discord.Forbidden:
+            logger.warning(f"[ANTI-NUKE] لا يمكن قراءة Audit Logs في {guild.id}")
+        except Exception as e:
+            logger.error(f"[ANTI-NUKE] خطأ في قراءة Audit Logs: {e}")
+        return None
+
+    def _is_trusted(self, guild: discord.Guild, user: discord.abc.User) -> bool:
+        if user.id == self.bot.user.id:
+            return True
+        if guild.owner_id == user.id:
+            return True
+        if user.id in ANTI_NUKE_TRUSTED_USER_IDS:
+            return True
+        return False
+
+    async def _send_alert(self, guild: discord.Guild, action: str, executor: Optional[discord.abc.User],
+                          count: int, limit: int):
+        now = time.time()
+        cooldown_key = action
+        guild_alerts = self._alert_cooldown.setdefault(guild.id, {})
+        if now - guild_alerts.get(cooldown_key, 0) < ANTI_NUKE_CONFIG["alert_cooldown"]:
+            return
+        guild_alerts[cooldown_key] = now
+
+        config = load_config()
+        log_channel_id = config.get("guilds", {}).get(str(guild.id), {}).get("anti_nuke_log_channel_id")
+        if not log_channel_id:
+            log_channel_id = config.get("guilds", {}).get(str(guild.id), {}).get("moderation_log_channel_id")
+        if not log_channel_id:
+            logger.warning(f"[ANTI-NUKE] لا توجد قناة logs محددة للسيرفر {guild.id}")
+        else:
+            channel = guild.get_channel(log_channel_id)
+            if channel and isinstance(channel, discord.TextChannel):
+                executor_text = f"{executor.mention} ({executor})" if executor else "غير معروف"
+                embed = discord.Embed(
+                    title="🚨 Anti-Nuke Alert",
+                    description=f"تم اكتشاف نشاط مشبوه في السيرفر: **{action}**",
+                    color=discord.Color.red(),
+                    timestamp=datetime.now(timezone.utc)
+                )
+                embed.add_field(name="الإجراء", value=action, inline=True)
+                embed.add_field(name="عدد المرات", value=f"{count}/{limit}", inline=True)
+                embed.add_field(name="المنفذ المحتمل", value=executor_text, inline=False)
+                embed.set_footer(text="Za3bour Anti-Nuke System")
+                try:
+                    await channel.send(embed=embed)
+                except Exception as e:
+                    logger.error(f"[ANTI-NUKE] فشل إرسال التنبيه: {e}")
+
+        log_entry = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "guild_id": guild.id,
+            "action": action,
+            "executor_id": executor.id if executor else None,
+            "executor_name": str(executor) if executor else None,
+            "count": count,
+            "limit": limit,
+        }
+        nuke_log = load_anti_nuke_log()
+        nuke_log.append(log_entry)
+        if len(nuke_log) > 500:
+            nuke_log = nuke_log[-500:]
+        save_anti_nuke_log(nuke_log)
+
+    async def _handle_action(self, guild: discord.Guild, action_key: str, action_name: str,
+                             limit_key: str, window_key: str,
+                             audit_action: Optional[discord.AuditLogAction] = None,
+                             target_id: int = None):
+        limit = ANTI_NUKE_CONFIG[limit_key]
+        window = ANTI_NUKE_CONFIG[window_key]
+        async with self._lock:
+            exceeded = self._check_limit(guild.id, action_key, limit, window)
+        if not exceeded:
+            return
+        executor = None
+        if audit_action:
+            executor = await self._get_audit_executor(guild, audit_action, target_id)
+        if executor and self._is_trusted(guild, executor):
+            logger.info(f"[ANTI-NUKE] تجاهل إجراء {action_name} من مستخدم موثوق: {executor}")
+            return
+        history = self._get_guild_history(guild.id)[action_key]
+        current_count = len(history)
+        logger.warning(f"[ANTI-NUKE] تجاوز الحد: {action_name} ({current_count}/{limit}) في {guild.name}")
+        await self._send_alert(guild, action_name, executor, current_count, limit)
+
+    async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel):
+        await self._handle_action(
+            channel.guild, "channel_delete", f"حذف قناة ({channel.name})",
+            "channel_delete_limit", "channel_delete_window",
+            discord.AuditLogAction.channel_delete, channel.id
+        )
+
+    async def on_guild_channel_create(self, channel: discord.abc.GuildChannel):
+        await self._handle_action(
+            channel.guild, "channel_create", "إنشاء قناة",
+            "channel_create_limit", "channel_create_window",
+            discord.AuditLogAction.channel_create, channel.id
+        )
+
+    async def on_guild_role_delete(self, role: discord.Role):
+        await self._handle_action(
+            role.guild, "role_delete", f"حذف رتبة ({role.name})",
+            "role_delete_limit", "role_delete_window",
+            discord.AuditLogAction.role_delete, role.id
+        )
+
+    async def on_guild_role_create(self, role: discord.Role):
+        await self._handle_action(
+            role.guild, "role_create", "إنشاء رتبة",
+            "role_create_limit", "role_create_window",
+            discord.AuditLogAction.role_create, role.id
+        )
+
+    async def on_member_ban(self, guild: discord.Guild, user: discord.User):
+        await self._handle_action(
+            guild, "ban", "Ban جماعي",
+            "ban_limit", "ban_window",
+            discord.AuditLogAction.ban, user.id
+        )
+
+    async def on_member_remove(self, member: discord.Member):
+        try:
+            audit = await self._get_audit_executor(member.guild, discord.AuditLogAction.kick, member.id)
+            if audit:
+                await self._handle_action(
+                    member.guild, "kick", "Kick جماعي",
+                    "kick_limit", "kick_window",
+                    discord.AuditLogAction.kick, member.id
+                )
+        except Exception:
+            pass
+
+    async def on_guild_channel_update(self, before: discord.abc.GuildChannel, after: discord.abc.GuildChannel):
+        try:
+            if before.overwrites == after.overwrites:
+                return
+            await self._handle_action(
+                after.guild, "permission_change", "تغيير صلاحيات قناة",
+                "permission_change_limit", "permission_change_window",
+                discord.AuditLogAction.channel_update, after.id
+            )
+        except Exception:
+            pass
+
+    async def on_guild_role_update(self, before: discord.Role, after: discord.Role):
+        try:
+            if before.permissions == after.permissions:
+                return
+            await self._handle_action(
+                after.guild, "permission_change", "تغيير صلاحيات رتبة",
+                "permission_change_limit", "permission_change_window",
+                discord.AuditLogAction.role_update, after.id
+            )
+        except Exception:
+            pass
+
+    async def on_guild_emojis_update(self, guild: discord.Guild, before, after):
+        pass
+
+    async def on_webhooks_update(self, channel: discord.abc.GuildChannel):
+        await self._handle_action(
+            channel.guild, "webhook_change", "تغيير Webhooks",
+            "webhook_change_limit", "webhook_change_window",
+            discord.AuditLogAction.webhook_create, channel.id
+        )
 
 # ============================================================
 # 14. نظام التعديل (ModerationSystem) - مطور بالكامل
@@ -1956,14 +1897,8 @@ class ModerationSystem:
             confidence += 0.2
 
         educational_patterns = [
-            r'ما معنى كلمة',
-            r'معنى',
-            r'تعريف',
-            r'ماذا تعني',
-            r'شرح',
-            r'مثال',
-            r'ما هي',
-            r'كيف تكتب'
+            r'ما معنى كلمة', r'معنى', r'تعريف', r'ماذا تعني', r'شرح',
+            r'مثال', r'ما هي', r'كيف تكتب'
         ]
         for pattern in educational_patterns:
             if re.search(pattern, text_lower):
@@ -1988,7 +1923,6 @@ class ModerationSystem:
     async def _update_moderation_history(self, guild_id: int, user_id: int, entry: dict):
         profile = await self.bot._get_user_profile(guild_id, user_id)
         if not profile:
-            # إنشاء ملف تعريف أساسي إذا لم يكن موجوداً
             profile = {
                 "guild_id": guild_id,
                 "user_id": user_id,
@@ -2018,13 +1952,11 @@ class ModerationSystem:
 
     async def _calculate_timeout_duration(self, guild_id: int, user_id: int, severity: int) -> int:
         history = await self._get_moderation_history(guild_id, user_id)
-
         now = datetime.now(timezone.utc)
         week_ago = now - timedelta(days=7)
         recent_violations = []
         for h in history:
             try:
-                # BUG 2 fix: الحفاظ على tzinfo بدل حذفه، لتفادي مقارنة naive مع aware.
                 ts_raw = h.get("timestamp")
                 if isinstance(ts_raw, str):
                     ts = datetime.fromisoformat(ts_raw)
@@ -2045,7 +1977,6 @@ class ModerationSystem:
         recent_minutes = []
         for h in history:
             try:
-                # BUG 2 fix (نفس المنطق في الحلقة الثانية).
                 ts_raw = h.get("timestamp")
                 if isinstance(ts_raw, str):
                     ts = datetime.fromisoformat(ts_raw)
@@ -2073,15 +2004,12 @@ class ModerationSystem:
     async def moderate_message(self, message: discord.Message) -> Optional[dict]:
         if not MODERATION_ENABLED:
             return None
-
         if message.author.bot:
             return None
-
         if message.content.startswith('/'):
             return None
 
         severity, confidence, target_flag = self._get_profanity_score(message.content)
-
         prohibited = any(word in message.content.lower() for word in self.profanity_list.get("prohibited_requests", []))
         if prohibited:
             severity = max(severity, 2)
@@ -2094,7 +2022,6 @@ class ModerationSystem:
         if message.mentions:
             target = message.mentions[0]
         elif message.reference:
-            # BUG 5 fix: حماية DeletedReferencedMessage هنا أيضاً.
             resolved = message.reference.resolved
             if resolved is not None and getattr(resolved, 'author', None) is not None:
                 target = resolved.author
@@ -2149,8 +2076,6 @@ class ModerationSystem:
         }
 
     async def apply_timeout(self, member: discord.Member, reason: str, duration_minutes: int) -> bool:
-        # BUG 1 fix: نبني الـ entry مرة واحدة ونضيفه إلى السجل مرة واحدة فقط في نهاية كل مسار.
-        # (سابقاً كان يُضاف مبدئياً ثم يُضاف مجدداً بعد التعديل → duplicate rows.)
         entry = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "reason": reason,
@@ -2175,7 +2100,6 @@ class ModerationSystem:
 
             entry["executed"] = True
             await self._update_moderation_history(member.guild.id, member.id, entry)
-
             await self._log_moderation_event(member, reason, duration_minutes, executed=True)
             await self._send_timeout_dm(member, reason, duration_minutes)
             return True
@@ -2278,11 +2202,14 @@ class ZaboorBot(commands.Bot):
         intents = discord.Intents.default()
         intents.message_content = True
         intents.members = True
+        intents.guilds = True
+        intents.moderation = True
         super().__init__(command_prefix="!", intents=intents)
 
-        self.ai_client = GroqClient()
+        self.ai_client = CloudflareAIClient()
         self.memory = ConversationMemory()
         self.mood_manager = MoodManager()
+        self.anti_nuke = AntiNukeSystem(self)
         self.user_cooldowns: Dict[str, float] = {}
         self.ai_chat_cooldowns: Dict[str, float] = {}
 
@@ -2306,13 +2233,11 @@ class ZaboorBot(commands.Bot):
         self._max_processed_ids = 1000
         self._processed_ids_lock = asyncio.Lock()
 
-        # BUG 7 fix: علامة لمنع تكرار التهيئة الثقيلة عند إعادة الاتصال (on_ready fires again on RESUME).
         self._ready_done = False
 
-        # نظام فاصل المحادثة (4 دقائق)
-        self.separator_tasks: Dict[int, asyncio.Task] = {}  # channel_id -> task
-        self.separator_sent: Dict[int, bool] = {}          # channel_id -> bool
-        self.separator_delay = 240  # 4 minutes
+        self.separator_tasks: Dict[int, asyncio.Task] = {}
+        self.separator_sent: Dict[int, bool] = {}
+        self.separator_delay = 240
 
         self.common_games = [
             "Arena Breakout", "CS2", "Counter-Strike", "GTA V", "Grand Theft Auto", "Minecraft",
@@ -2329,39 +2254,24 @@ class ZaboorBot(commands.Bot):
         ]
 
         self.general_interests = {
-            "سينما": "أفلام وسينما",
-            "فيلم": "أفلام وسينما",
-            "movie": "أفلام وسينما",
-            "قراءة": "قراءة وكتب",
-            "كتب": "قراءة وكتب",
-            "music": "موسيقى",
-            "موسيقى": "موسيقى",
-            "أغاني": "موسيقى",
-            "برمجة": "برمجة وتقنية",
-            "تطوير": "برمجة وتقنية",
-            "تقنية": "برمجة وتقنية",
-            "تصميم": "تصميم وجرافيك",
-            "فن": "فنون وإبداع",
-            "رياضة": "رياضة",
-            "كرة قدم": "رياضة",
-            "سباحة": "رياضة",
-            "شطرنج": "شطرنج",
-            "تعليم": "تعليم وتطوير ذاتي",
+            "سينما": "أفلام وسينما", "فيلم": "أفلام وسينما", "movie": "أفلام وسينما",
+            "قراءة": "قراءة وكتب", "كتب": "قراءة وكتب",
+            "music": "موسيقى", "موسيقى": "موسيقى", "أغاني": "موسيقى",
+            "برمجة": "برمجة وتقنية", "تطوير": "برمجة وتقنية", "تقنية": "برمجة وتقنية",
+            "تصميم": "تصميم وجرافيك", "فن": "فنون وإبداع",
+            "رياضة": "رياضة", "كرة قدم": "رياضة", "سباحة": "رياضة",
+            "شطرنج": "شطرنج", "تعليم": "تعليم وتطوير ذاتي",
         }
 
-        # PostgreSQL database connection pool
         self.db = None
 
-        # ===== نظام المعالجة المتزامن =====
         self.conversation_queues: Dict[str, asyncio.Queue] = {}
         self.conversation_tasks: Dict[str, asyncio.Task] = {}
-        self.conversation_queue_sizes: Dict[str, int] = {}   # اختياري لتتبع الحجم
+        self.conversation_queue_sizes: Dict[str, int] = {}
         self.shutdown_event = asyncio.Event()
         self.idle_timeout = ZABBOUR_IDLE_TIMEOUT
 
     async def setup_hook(self):
-        """مزامنة Slash Commands بعد تسجيل الدخول."""
-        # 1. تسجيل الأوامر
         logger.info("🔧 Registering Slash Commands...")
         await setup_slash_commands(self)
         local_commands = self.tree.get_commands()
@@ -2372,7 +2282,6 @@ class ZaboorBot(commands.Bot):
         else:
             logger.error("❌ Slash command registration failed: tree is empty.")
 
-        # 2. مزامنة مع Discord
         logger.info("🔄 Synchronizing Slash Commands with Discord...")
         try:
             synced = await self.tree.sync()
@@ -2388,18 +2297,17 @@ class ZaboorBot(commands.Bot):
     async def on_ready(self):
         logger.info(f"✅ {BOT_NAME} is online!")
         logger.info(f"Logged in as {self.user} (ID: {self.user.id})")
-        logger.info(f"Groq model: {GROQ_MODEL}")
+        logger.info(f"Cloudflare AI model: {CLOUDFLARE_MODEL}")
         logger.info(f"👤 Creator: {CREATOR_NAME} ({CREATOR_DISCORD_USERNAME})")
         logger.info(f"🏠 Server: {SERVER_NAME}")
-        groq_configured = getattr(self.ai_client, 'client', None) is not None
-        logger.info(f"🔑 Groq API configured: {'yes' if groq_configured else 'no'}")
+        cf_configured = getattr(self.ai_client, 'client', None) is not None
+        logger.info(f"🔑 Cloudflare AI configured: {'yes' if cf_configured else 'no'}")
         activity = discord.Game(name="🎮 | /zaboor")
         await self.change_presence(activity=activity)
 
         self.mood_manager.set_bot_user_id(self.user.id)
         self.mood_manager.set_bot(self)
 
-        # BUG 7 fix: تهيئة الموارد الثقيلة مرة واحدة فقط (تمنع تسريب pool عند on_ready المتكرر).
         if getattr(self, "_ready_done", False):
             logger.info("♻️ on_ready fired again (reconnect); skipping heavy re-init.")
             return
@@ -2407,12 +2315,10 @@ class ZaboorBot(commands.Bot):
 
         asyncio.create_task(self._update_server_context())
 
-        # تهيئة PostgreSQL (إذا كان DATABASE_URL موجوداً)
         try:
             from database import UserProfileDB
             self.db = UserProfileDB()
             await self.db.connect()
-            # ترحيل البيانات من JSON إلى PostgreSQL إذا كانت قاعدة البيانات فارغة
             if self.user_profiles:
                 async with self.db.pool.acquire() as conn:
                     count = await conn.fetchval("SELECT COUNT(*) FROM user_profiles")
@@ -2426,9 +2332,6 @@ class ZaboorBot(commands.Bot):
             logger.warning("⚠️ database.py not found; PostgreSQL will not be used.")
         except Exception as e:
             logger.error(f"❌ Failed to initialize PostgreSQL: {e}. Falling back to JSON.")
-
-        # بدء مهمة مراقبة وإدارة الطوابق (اختيارية)
-        # لا حاجة لبدء عمال، لأنهم يبدأون عند الحاجة.
 
     # ============================================================
     # نظام فاصل المحادثة (Separator) - لم يتغير
@@ -2494,24 +2397,12 @@ class ZaboorBot(commands.Bot):
 
     def _normalize_user_profile(self, profile: dict) -> dict:
         defaults = {
-            "guild_id": None,
-            "user_id": None,
-            "username": None,
-            "display_name": None,
-            "first_seen": datetime.now(timezone.utc),
-            "last_seen": datetime.now(timezone.utc),
-            "interaction_count": 0,
-            "interests": [],
-            "preferences": {},
-            "communication_style": "normal",
-            "known_topics": [],
-            "notes": [],
-            "summary": "",
-            "games": [],
-            "movie_preferences": [],
-            "recent_topics": [],
-            "problem_history": [],
-            "moderation_history": [],
+            "guild_id": None, "user_id": None, "username": None, "display_name": None,
+            "first_seen": datetime.now(timezone.utc), "last_seen": datetime.now(timezone.utc),
+            "interaction_count": 0, "interests": [], "preferences": {},
+            "communication_style": "normal", "known_topics": [], "notes": [], "summary": "",
+            "games": [], "movie_preferences": [], "recent_topics": [],
+            "problem_history": [], "moderation_history": [],
         }
         for key, default_value in defaults.items():
             if key not in profile:
@@ -2550,24 +2441,14 @@ class ZaboorBot(commands.Bot):
         key = self._get_profile_key(guild_id, user_id)
         if key not in self.user_profiles:
             self.user_profiles[key] = self._normalize_user_profile({
-                "guild_id": guild_id,
-                "user_id": user_id,
-                "username": None,
-                "display_name": None,
+                "guild_id": guild_id, "user_id": user_id,
+                "username": None, "display_name": None,
                 "first_seen": datetime.now(timezone.utc),
                 "last_seen": datetime.now(timezone.utc),
-                "interaction_count": 0,
-                "interests": [],
-                "preferences": {},
-                "communication_style": "normal",
-                "known_topics": [],
-                "notes": [],
-                "summary": "",
-                "games": [],
-                "movie_preferences": [],
-                "recent_topics": [],
-                "problem_history": [],
-                "moderation_history": []
+                "interaction_count": 0, "interests": [], "preferences": {},
+                "communication_style": "normal", "known_topics": [], "notes": [], "summary": "",
+                "games": [], "movie_preferences": [], "recent_topics": [],
+                "problem_history": [], "moderation_history": []
             })
             logger.info(f"[MEMORY] Created new profile for user {user_id} in guild {guild_id}")
         else:
@@ -2642,24 +2523,14 @@ class ZaboorBot(commands.Bot):
                 profile = await self._get_user_profile(guild_id, user_id)
                 if not profile:
                     profile = {
-                        "guild_id": guild_id,
-                        "user_id": user_id,
-                        "username": user.name,
-                        "display_name": user.display_name,
+                        "guild_id": guild_id, "user_id": user_id,
+                        "username": user.name, "display_name": user.display_name,
                         "first_seen": datetime.now(timezone.utc),
                         "last_seen": datetime.now(timezone.utc),
-                        "interaction_count": 0,
-                        "interests": [],
-                        "preferences": {},
-                        "communication_style": "normal",
-                        "known_topics": [],
-                        "notes": [],
-                        "summary": "",
-                        "games": [],
-                        "movie_preferences": [],
-                        "recent_topics": [],
-                        "problem_history": [],
-                        "moderation_history": []
+                        "interaction_count": 0, "interests": [], "preferences": {},
+                        "communication_style": "normal", "known_topics": [], "notes": [], "summary": "",
+                        "games": [], "movie_preferences": [], "recent_topics": [],
+                        "problem_history": [], "moderation_history": []
                     }
                 profile["username"] = user.name
                 profile["display_name"] = user.display_name
@@ -2667,19 +2538,15 @@ class ZaboorBot(commands.Bot):
                 profile["interaction_count"] = profile.get("interaction_count", 0) + 1
 
                 games, general, movies, topics = self._extract_interests_from_text(text)
-
                 for game in games:
                     if game not in profile["games"]:
                         profile["games"].append(game)
-
                 for interest in general:
                     if interest not in profile["interests"]:
                         profile["interests"].append(interest)
-
                 for pref in movies:
                     if pref not in profile["movie_preferences"]:
                         profile["movie_preferences"].append(pref)
-
                 for topic in topics:
                     if topic not in profile["known_topics"]:
                         profile["known_topics"].append(topic)
@@ -2714,19 +2581,15 @@ class ZaboorBot(commands.Bot):
         profile["interaction_count"] = profile.get("interaction_count", 0) + 1
 
         games, general, movies, topics = self._extract_interests_from_text(text)
-
         for game in games:
             if game not in profile["games"]:
                 profile["games"].append(game)
-
         for interest in general:
             if interest not in profile["interests"]:
                 profile["interests"].append(interest)
-
         for pref in movies:
             if pref not in profile["movie_preferences"]:
                 profile["movie_preferences"].append(pref)
-
         for topic in topics:
             if topic not in profile["known_topics"]:
                 profile["known_topics"].append(topic)
@@ -2778,7 +2641,6 @@ class ZaboorBot(commands.Bot):
     async def _search_user_by_name(self, guild_id: int, name: str) -> Optional[Tuple[int, dict]]:
         if not name or not guild_id:
             return None
-
         name_lower = name.lower().strip()
         if not name_lower:
             return None
@@ -2805,7 +2667,6 @@ class ZaboorBot(commands.Bot):
                 if member.name.lower() == name_lower or member.display_name.lower() == name_lower:
                     profile = await self._get_user_profile(guild_id, member.id)
                     return (member.id, profile)
-
         return None
 
     async def _resolve_mentioned_user(self, guild_id: int, query: str) -> Optional[Tuple[int, dict]]:
@@ -2863,7 +2724,6 @@ class ZaboorBot(commands.Bot):
                 result = await self._search_user_by_name(guild_id, word)
                 if result:
                     return result
-
         return None
 
     # ============================================================
@@ -2876,37 +2736,24 @@ class ZaboorBot(commands.Bot):
                 if guild.id not in self.server_context_cache:
                     self.server_context_cache[guild.id] = {}
 
-                ctx = {
-                    "name": guild.name,
-                    "id": guild.id,
-                    "channels": {},
-                    "categories": {},
-                    "roles": {},
-                }
+                ctx = {"name": guild.name, "id": guild.id, "channels": {}, "categories": {}, "roles": {}}
 
                 for channel in guild.text_channels:
                     is_private = self.security_manager.is_private(guild.id, channel.id)
                     ctx["channels"][channel.name.lower()] = {
-                        "id": channel.id,
-                        "name": channel.name,
-                        "mention": channel.mention,
+                        "id": channel.id, "name": channel.name, "mention": channel.mention,
                         "category": channel.category.name if channel.category else None,
-                        "position": channel.position,
-                        "is_private": is_private
+                        "position": channel.position, "is_private": is_private
                     }
 
                 for category in guild.categories:
                     ctx["categories"][category.name.lower()] = {
-                        "id": category.id,
-                        "name": category.name,
-                        "position": category.position
+                        "id": category.id, "name": category.name, "position": category.position
                     }
 
                 for role in guild.roles:
                     ctx["roles"][role.name.lower()] = {
-                        "id": role.id,
-                        "name": role.name,
-                        "mention": role.mention,
+                        "id": role.id, "name": role.name, "mention": role.mention,
                     }
 
                 self.server_context_cache[guild.id] = ctx
@@ -2917,7 +2764,6 @@ class ZaboorBot(commands.Bot):
                 self.private_channel_names_cache[guild.id] = private_names
 
                 logger.info(f"✅ Updated server context for guild {guild.name} (تم حماية {len(private_names)} قناة خاصة)")
-
         except Exception as e:
             logger.error(f"Failed to update server context: {e}")
 
@@ -2945,7 +2791,6 @@ class ZaboorBot(commands.Bot):
         mention_pattern = re.compile(r'<#(\d+)>')
         for match in mention_pattern.finditer(text):
             mentioned_id = int(match.group(1))
-            # BUG 4 fix: channels_by_id مفاتيحه str، لذا نقارن بالنسخة النصية.
             if str(mentioned_id) in self.channel_knowledge.channels_by_id:
                 continue
             else:
@@ -2957,7 +2802,6 @@ class ZaboorBot(commands.Bot):
 
         text = re.sub(r'<#?CHANNEL[_\- ]*ID>', '', text, flags=re.IGNORECASE)
         text = re.sub(r'CHANNEL[_\- ]*ID', '', text, flags=re.IGNORECASE)
-
         return text
 
     async def _get_user_relevant_channels_async(self, guild_id: int, user_id: int, limit: int = 2) -> List[str]:
@@ -3273,7 +3117,6 @@ class ZaboorBot(commands.Bot):
     # ============================================================
 
     def _get_conversation_key(self, message: discord.Message) -> str:
-        """إنشاء مفتاح فريد للمحادثة بناءً على السيرفر والقناة والـ thread والمستخدم."""
         guild_id = message.guild.id if message.guild else 0
         channel_id = message.channel.id
         thread_id = message.thread.id if message.thread else 0
@@ -3286,14 +3129,12 @@ class ZaboorBot(commands.Bot):
         return self.conversation_queues[key]
 
     async def _start_consumer(self, key: str):
-        """بدء مهمة مستهلك للمفتاح إذا لم تكن موجودة."""
         if key in self.conversation_tasks and not self.conversation_tasks[key].done():
             return
         task = asyncio.create_task(self._consumer(key))
         self.conversation_tasks[key] = task
 
     async def _consumer(self, key: str):
-        """مهمة مستهلك لمفتاح معين: تستهلك من الطابور وتعالج الرسائل بالترتيب."""
         queue = self.conversation_queues.get(key)
         if not queue:
             logger.warning(f"Consumer started for key {key} but queue not found.")
@@ -3304,39 +3145,29 @@ class ZaboorBot(commands.Bot):
                 try:
                     payload = await asyncio.wait_for(queue.get(), timeout=self.idle_timeout)
                 except asyncio.TimeoutError:
-                    # انتهت مهلة الخمول، ننهي المهمة
                     logger.debug(f"Consumer for key {key} idle timeout, stopping.")
                     break
                 except asyncio.CancelledError:
                     break
 
-                # معالجة الرسالة
                 try:
                     await self._process_message(payload)
                 except Exception as e:
                     logger.error(f"Error processing message from queue (key {key}): {e}")
                 finally:
                     queue.task_done()
-
         finally:
-            # إزالة المهمة عند الانتهاء
             if key in self.conversation_tasks:
                 del self.conversation_tasks[key]
-            # إذا كان الطابور لا يزال يحتوي على عناصر ولم نغلق، نبدأ مهمة جديدة
             if not queue.empty() and not self.shutdown_event.is_set():
                 asyncio.create_task(self._start_consumer(key))
 
     async def _process_message(self, payload: dict):
-        """
-        منطق معالجة الرسالة الكامل (مستخرج من on_message).
-        يتم استدعاؤه من المستهلك.
-        """
         message = payload["message"]
         reply_context = payload.get("reply_context")
         user_message = payload["user_message"]
         is_mention = payload.get("is_mention", False)
 
-        # التحقق من التكرار مرة أخرى (حماية إضافية)
         if message.id in self._processed_message_ids:
             logger.info(f"[DUPLICATE] Ignoring already processed message ID in worker: {message.id}")
             return
@@ -3346,23 +3177,17 @@ class ZaboorBot(commands.Bot):
         user_id_conv = message.author.id
         user_display_name = message.author.display_name
 
-        # تحديث الملف الشخصي والتفاعل
         if guild_id:
             await self._update_user_profile_with_interaction(
-                guild_id,
-                message.author.id,
-                user_message,
-                message.author
+                guild_id, message.author.id, user_message, message.author
             )
 
-        # تحديث المزاج باستخدام النص الأصلي
         if PERSONALITY_SETTINGS["mood_enabled"]:
             self.mood_manager.update_from_text(message.content, bot_user_id=self.user.id, message=message)
 
         mood_label = self.mood_manager.get_mood_label()
         mood_instruction = self.mood_manager.get_mood_instruction()
 
-        # جلب التاريخ والسياق
         history = self.memory.get_history(guild_id, channel_id, user_id_conv)
         additional_context = self.memory.get_context(guild_id, channel_id, user_id_conv)
 
@@ -3370,7 +3195,6 @@ class ZaboorBot(commands.Bot):
         if guild_id:
             server_context = await self._get_server_context(guild_id, user_message, additional_context, user_id_conv)
 
-        # جلب الملف الشخصي للمستخدم الحالي
         user_profile = await self._get_user_profile(guild_id, user_id_conv) if guild_id else None
         if user_profile and PERSONALITY_SETTINGS["memory_enabled"]:
             user_summary = await self._get_user_summary_async(guild_id, user_id_conv)
@@ -3378,37 +3202,30 @@ class ZaboorBot(commands.Bot):
             if user_profile.get("games"):
                 server_context += f"الألعاب المفضلة: {', '.join(user_profile['games'][:5])}\n"
 
-        # إضافة رسالة المستخدم إلى الذاكرة
         self.memory.add_message(guild_id, channel_id, user_id_conv, "user", user_message, user_display_name)
 
-        # بناء الـ System Prompt
         system_prompt = self.get_system_prompt_with_mood(
             mood_label, server_context, user_message, mood_instruction
         )
 
         user_message_with_name = f"[{user_display_name}]: {user_message}"
 
-        # استدعاء الـ AI (Groq)
         raw_response = await self.ai_client.ask(
             system_prompt=system_prompt,
             conversation_history=history,
             user_message=user_message_with_name,
         )
 
-        # P5 fix: تفريق واضح بين نجاح Groq وفشله. لا نطبع "Successfully processed" إلا عند النجاح.
         ai_succeeded = bool(isinstance(raw_response, str) and raw_response.strip())
         if ai_succeeded:
-            logger.info(f"[AI] Groq request succeeded for message ID: {message.id}")
+            logger.info(f"[AI] Cloudflare AI request succeeded for message ID: {message.id}")
         else:
-            logger.warning(f"[AI] Groq request failed; fallback response will be used for message ID: {message.id}")
+            logger.warning(f"[AI] Cloudflare AI request failed; fallback response will be used for message ID: {message.id}")
 
-        # تنقية الرد
         response = self._sanitize_response(raw_response, guild_id)
 
-        # إضافة رد المساعد إلى الذاكرة
         self.memory.add_message(guild_id, channel_id, user_id_conv, "assistant", response)
 
-        # تحديث السياق (الفعالية الحالية)
         event = self.channel_knowledge.get_current_event()
         if event and event.get("enabled"):
             self.memory.update_context(guild_id, channel_id, user_id_conv, {
@@ -3421,21 +3238,15 @@ class ZaboorBot(commands.Bot):
                 "last_intent": self.channel_knowledge.detect_intent(user_message)
             })
 
-        # إرسال الرد إلى Discord
         await self._send_safe_response(
-            message.channel,
-            response,
-            reference=reply_context,
-            mention_author=False
+            message.channel, response, reference=reply_context, mention_author=False
         )
 
-        # إضافة ID الرسالة إلى مجموعة المعالجة (لمنع التكرار)
         async with self._processed_ids_lock:
             if len(self._processed_message_ids) > self._max_processed_ids:
                 self._processed_message_ids.clear()
             self._processed_message_ids.add(message.id)
 
-        # P5 fix: log نهائي محايد يوضح الحالة الفعلية بدل "Successfully processed".
         logger.info(f"[AI] Message processing completed (ai_succeeded={ai_succeeded}) for message ID: {message.id}")
 
     # ============================================================
@@ -3452,7 +3263,6 @@ class ZaboorBot(commands.Bot):
 
         content = message.content.strip()
 
-        # الفلاتر الأساسية
         if '*' in content:
             logger.info(f"[FILTER] Ignored message with '*' from {message.author}")
             return
@@ -3465,9 +3275,6 @@ class ZaboorBot(commands.Bot):
             logger.info(f"[FILTER] Ignored punctuation-only message from {message.author}")
             return
 
-        # P2 fix: moderation أصبحت مستقلة تماماً عن should_respond.
-        # تُفحص كل رسالة (بعد الفلاتر) بغض النظر إن كانت ستستدعي AI أم لا.
-        # P3 fix: دعم action="warn" بإرسال تحذير reply في القناة (بأقل تغيير ممكن، بدون DB schema جديد).
         if MODERATION_ENABLED:
             moderation_result = await self.moderation.moderate_message(message)
             if moderation_result:
@@ -3477,48 +3284,37 @@ class ZaboorBot(commands.Bot):
                     if target and isinstance(target, discord.Member):
                         duration = moderation_result.get("duration", TIMEOUT_DURATION_MINUTES)
                         success = await self.moderation.apply_timeout(
-                            target,
-                            moderation_result["reason"],
-                            duration
+                            target, moderation_result["reason"], duration
                         )
                         if success:
                             try:
                                 await message.channel.send(
                                     f"🛡️ {target.mention} تم وضعه في Timeout لمدة {duration} دقيقة بسبب: {moderation_result['reason']}",
-                                    reference=message,
-                                    mention_author=False
+                                    reference=message, mention_author=False
                                 )
                             except Exception as e:
                                 logger.error(f"Failed to send timeout notice: {e}")
-                            # تحديث المزاج بسبب المخالفة
                             self.mood_manager.update_from_text(content, is_moderation_violation=True, bot_user_id=self.user.id, message=message)
                         else:
                             try:
                                 await message.channel.send(
                                     "⚠️ لم أتمكن من تطبيق Timeout على العضو، قد لا أملك الصلاحيات الكافية أو أن العضو أعلى مني في الترتيب.",
-                                    reference=message,
-                                    mention_author=False
+                                    reference=message, mention_author=False
                                 )
                             except Exception as e:
                                 logger.error(f"Failed to send timeout failure notice: {e}")
-                        # Timeout stops further processing (same behavior as before).
                         return
                 elif moderation_action == "warn":
-                    # P3 fix: تنفيذ warning reply فقط، بدون إيقاف الـ flow.
-                    # لا ننشئ نظام warnings جديد، ولا نغيّر DB schema.
-                    # الـ logging الحالي (_log_moderation_event) خاص بـ timeout، لذا لا نلمسه.
                     try:
                         await message.channel.send(
                             f"⚠️ {message.author.mention}، انتبه لألفاظك. تم تسجيل تحذير لك.",
-                            reference=message,
-                            mention_author=False
+                            reference=message, mention_author=False
                         )
                     except discord.Forbidden:
                         logger.warning(f"Forbidden: cannot send warning reply in channel {message.channel.id}")
                     except Exception as e:
                         logger.error(f"Failed to send warning reply: {e}")
 
-        # تحديد ما إذا كان يجب الرد
         should_respond = False
         reply_context = None
         user_message = ""
@@ -3533,7 +3329,6 @@ class ZaboorBot(commands.Bot):
 
         elif RESPOND_TO_REPLIES and message.reference:
             ref = message.reference
-            # BUG 5 fix: حماية من DeletedReferencedMessage (resolved ليس None لكن author غير متاح).
             resolved = ref.resolved
             if resolved is not None and getattr(resolved, 'author', None) is not None:
                 if resolved.author.id == self.user.id:
@@ -3558,7 +3353,6 @@ class ZaboorBot(commands.Bot):
                         user_message = content
                         reply_context = message
 
-        # تحديث مؤقت الفاصل
         if should_respond:
             self._reset_conversation_timer(message.channel.id)
 
@@ -3566,7 +3360,6 @@ class ZaboorBot(commands.Bot):
             await self.process_commands(message)
             return
 
-        # التحقق من Cooldown
         if reply_context is not None and self.user in message.mentions:
             cooldown_dict = self.user_cooldowns
             cooldown_time = USER_COOLDOWN
@@ -3580,17 +3373,14 @@ class ZaboorBot(commands.Bot):
             if now - cooldown_dict[user_id_str] < cooldown_time:
                 await message.channel.send(
                     "على مهلك يا وحش 😂 خليني ألحق أجاوبك.",
-                    reference=message,
-                    mention_author=False,
+                    reference=message, mention_author=False,
                 )
                 return
         cooldown_dict[user_id_str] = now
 
-        # إنشاء مفتاح المحادثة
         key = self._get_conversation_key(message)
         queue = self._get_or_create_queue(key)
 
-        # إنشاء الحمولة (payload)
         payload = {
             "message": message,
             "reply_context": reply_context,
@@ -3598,22 +3388,17 @@ class ZaboorBot(commands.Bot):
             "is_mention": self.user in message.mentions
         }
 
-        # إضافة إلى الطابور
         try:
             queue.put_nowait(payload)
         except asyncio.QueueFull:
             await message.channel.send(
                 "آسف، الطابور ممتلئ حالياً 😅 حاول مرة ثانية بعد شوي.",
-                reference=message,
-                mention_author=False,
+                reference=message, mention_author=False,
             )
             logger.warning(f"Queue full for key {key}, dropped message {message.id}")
             return
 
-        # بدء مهمة المستهلك إذا لم تكن موجودة
         await self._start_consumer(key)
-
-        # معالجة الأوامر (ربما لا حاجة، لكن للحفاظ على التوافق)
         await self.process_commands(message)
 
     # ============================================================
@@ -3654,7 +3439,7 @@ class ZaboorBot(commands.Bot):
                 if response:
                     welcome_msg = self._sanitize_response(response, member.guild.id)
             except Exception as e:
-                logger.warning(f"Failed to generate welcome via Groq: {e}")
+                logger.warning(f"Failed to generate welcome via Cloudflare AI: {e}")
 
         await channel.send(welcome_msg)
 
@@ -3699,17 +3484,12 @@ class ZaboorBot(commands.Bot):
     # ============================================================
 
     async def close(self):
-        """إيقاف البوت بشكل نظيف مع إلغاء جميع المهام والطوابير."""
         logger.info("🛑 Shutting down gracefully...")
-
-        # إشارة الإيقاف
         self.shutdown_event.set()
 
-        # إلغاء مهام المستهلكين
         for key, task in list(self.conversation_tasks.items()):
             if not task.done():
                 task.cancel()
-        # انتظار انتهاء المهام مع مهلة
         if self.conversation_tasks:
             try:
                 await asyncio.wait_for(
@@ -3721,22 +3501,19 @@ class ZaboorBot(commands.Bot):
             except Exception as e:
                 logger.error(f"Error during task cancellation: {e}")
 
-        # إلغاء مهام الفاصل
         for task in self.separator_tasks.values():
             if not task.done():
                 task.cancel()
 
-        # إغلاق اتصال قاعدة البيانات
         if self.db:
             await self.db.close()
 
-        # إغلاق اتصال Discord
         await super().close()
         logger.info("✅ Bot shut down successfully.")
 
 
 # ============================================================
-# 16. أوامر Slash Commands (مُحسَّنة مع الأوامر الجديدة وحذف /zaboor_profile)
+# 16. أوامر Slash Commands
 # ============================================================
 async def setup_slash_commands(bot: ZaboorBot):
     tree = bot.tree
@@ -3788,7 +3565,6 @@ async def setup_slash_commands(bot: ZaboorBot):
                 )
                 return
         bot.user_cooldowns[user_id] = now
-
         await interaction.response.defer(thinking=True)
 
         try:
@@ -3833,10 +3609,7 @@ async def setup_slash_commands(bot: ZaboorBot):
             bot.memory.add_message(guild_id, channel_id, user_id_conv, "assistant", response)
 
             await bot._send_safe_response(
-                interaction.channel,
-                response,
-                reference=None,
-                mention_author=False
+                interaction.channel, response, reference=None, mention_author=False
             )
 
         except asyncio.TimeoutError:
@@ -4303,7 +4076,6 @@ async def setup_slash_commands(bot: ZaboorBot):
 
         target_user = user or interaction.user
         key = bot._get_profile_key(guild_id, target_user.id)
-        # حذف من PostgreSQL
         if bot.db:
             try:
                 await bot.db.delete_user_profile(guild_id, target_user.id)
@@ -4313,7 +4085,6 @@ async def setup_slash_commands(bot: ZaboorBot):
             except Exception as e:
                 logger.error(f"Error deleting profile from PostgreSQL: {e}")
 
-        # حذف من JSON
         if key in bot.user_profiles:
             del bot.user_profiles[key]
             save_user_profiles(bot.user_profiles)
@@ -4341,7 +4112,6 @@ async def main():
     except KeyboardInterrupt:
         logger.info("🛑 إيقاف البوت بواسطة المستخدم.")
     finally:
-        # P9 fix: إزالة db.close() المكررة — bot.close() يتولى إغلاق DB pool.
         await bot.close()
 
 if __name__ == "__main__":
