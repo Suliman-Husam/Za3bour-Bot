@@ -1561,7 +1561,7 @@ class CloudflareAIClient:
         conversation_history: List[Dict[str, str]],
         user_message: str,
         temperature: float = 0.7,
-        max_tokens: int = 800,
+        max_tokens: int = 3000,
     ) -> Optional[str]:
         if not self.client:
             logger.error("❌ Cloudflare AI client غير مهيأ (لا يوجد API key).")
