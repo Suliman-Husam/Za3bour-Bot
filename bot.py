@@ -4,7 +4,7 @@
 """
 زعبور (Za3bour) – بوت Discord AI مع أنظمة شخصية، قواعد صارمة، تعديل، ووعي بالسيرفر.
 تم تطويره ليكون مساعداً ذكياً للسيرفر، بلهجة سورية ثابتة، ووعي كامل بالسيرفر.
-يدعم تعدد مفاتيح OpenRouter مع Failover تلقائي عند نفاذ الرصيد.
+يدعم Groq API باستخدام موديل openai/gpt-oss-20b.
 مزود بنظام أمني لمنع تسريب معلومات القنوات الخاصة والإدارية.
 ونظام معرفة متكامل بالقنوات ووظائفها والفعاليات الحالية مع نظام مزاج ديناميكي وسياق محادثة.
 ونظام ذاكرة دائم للأعضاء (Persistent User Profiles) مع فصل بين السيرفرات، وربط ذكي مع معرفة السيرفر.
@@ -47,12 +47,13 @@ load_dotenv()
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 
-# OpenRouter Configuration
-OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")  # legacy fallback
-OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "google/gemma-2-2b-it")
-OPENROUTER_BASE_URL = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
-OPENROUTER_REQUEST_TIMEOUT = int(os.getenv("OPENROUTER_REQUEST_TIMEOUT", "60"))
-OPENROUTER_KEY_COOLDOWN = int(os.getenv("OPENROUTER_KEY_COOLDOWN", "60"))  # seconds
+# Groq Configuration (OpenAI-compatible API)
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b")
+GROQ_BASE_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1")
+GROQ_REQUEST_TIMEOUT = int(os.getenv("GROQ_REQUEST_TIMEOUT", "60"))
+# GROQ_APP_NAME: إعداد تعريفي داخلي فقط. لا يُرسَل كـ header.
+GROQ_APP_NAME = os.getenv("GROQ_APP_NAME", "Za3bour")
 
 # Concurrent Processing Settings
 ZABBOUR_QUEUE_SIZE = int(os.getenv("ZABBOUR_QUEUE_SIZE", "50"))
@@ -1777,135 +1778,28 @@ class ConversationMemory:
         self.context.clear()
 
 # ============================================================
-# 13. عميل OpenRouter متعدد المفاتيح مع Failover تلقائي
+# 13. عميل Groq (OpenAI-compatible)
 # ============================================================
-class MultiKeyOpenRouterClient:
+class GroqClient:
+    """
+    عميل Groq باستخدام OpenAI-compatible API.
+    مفتاح واحد، موديل واحد. أي فشل يُعيد None (نفس سلوك OpenRouter السابق).
+    """
+
     def __init__(self):
-        self.keys = []
-        self._lock = asyncio.Lock()
-        self.current_index = 0
-
-        self._load_keys()
-
-        if not self.keys:
-            logger.error("❌ لا توجد مفاتيح OpenRouter صالحة. البوت لن يعمل.")
-            self.clients = []
+        self.api_key = os.getenv("GROQ_API_KEY")
+        if not self.api_key or not self.api_key.strip():
+            logger.error("❌ GROQ_API_KEY غير موجود. البوت لن يستطيع استخدام AI.")
+            self.client = None
             return
 
-        self.clients = []
-        for key in self.keys:
-            client = AsyncOpenAI(
-                api_key=key,
-                base_url=OPENROUTER_BASE_URL,
-                timeout=OPENROUTER_REQUEST_TIMEOUT,
-                max_retries=0,
-            )
-            self.clients.append({
-                "client": client,
-                "key": key,
-                "status": "healthy",
-                "cooldown_until": 0,
-                "fail_count": 0,
-                "index": len(self.clients) + 1
-            })
-
-        logger.info(f"✅ تم تهيئة عميل OpenRouter متعدد المفاتيح ({len(self.clients)} مفاتيح)")
-
-    def _load_keys(self):
-        keys = []
-        for i in range(1, 11):
-            key = os.getenv(f"OPENROUTER_API_KEY_{i}")
-            if key and key.strip():
-                keys.append(key.strip())
-                logger.info(f"  ✅ تم تحميل المفتاح #{i}")
-        if not keys:
-            legacy = os.getenv("OPENROUTER_API_KEY")
-            if legacy and legacy.strip():
-                keys.append(legacy.strip())
-                logger.info("  ✅ تم تحميل المفتاح القديم (Legacy)")
-        self.keys = keys
-
-    def _is_available(self, client_info: dict) -> bool:
-        if client_info["status"] == "cooldown":
-            if time.time() >= client_info["cooldown_until"]:
-                client_info["status"] = "healthy"
-                client_info["cooldown_until"] = 0
-                client_info["fail_count"] = 0
-                logger.info(f"✅ المفتاح #{client_info['index']} خرج من الهدنة وأصبح جاهزاً.")
-                return True
-            return False
-        return True
-
-    # P4 fix: استخراج Retry-After من خطأ OpenRouter بأمان.
-    # لا يُعيد أي secret. bounds: 5s → 600s.
-    def _extract_retry_after(self, error: Exception) -> Optional[int]:
-        try:
-            response = getattr(error, 'response', None)
-            if response is None:
-                return None
-            headers = getattr(response, 'headers', None)
-            if not headers:
-                return None
-            retry_after = None
-            try:
-                retry_after = headers.get('Retry-After') or headers.get('retry-after')
-            except Exception:
-                return None
-            if retry_after is None:
-                return None
-            try:
-                value = int(float(retry_after))
-            except (ValueError, TypeError):
-                return None
-            if value < 5:
-                value = 5
-            elif value > 600:
-                value = 600
-            return value
-        except Exception:
-            return None
-
-    # P4 fix: توقيع موسّع مع retry_after. السلوك الافتراضي محفوظ عند غياب retry_after.
-    def _mark_failed(self, client_info: dict, retry_after: Optional[int] = None):
-        if retry_after is not None:
-            cooldown = retry_after
-        else:
-            cooldown = OPENROUTER_KEY_COOLDOWN
-        client_info["status"] = "cooldown"
-        client_info["cooldown_until"] = time.time() + cooldown
-        client_info["fail_count"] += 1
-        # P4 fix: تسجيل status/key index/retry-after فقط — لا secrets.
-        logger.warning(
-            f"⏳ المفتاح #{client_info['index']} تم وضعه في هدنة لمدة {cooldown} ثانية "
-            f"(retry_after={'present' if retry_after is not None else 'absent'})."
+        self.client = AsyncOpenAI(
+            api_key=self.api_key,
+            base_url=GROQ_BASE_URL,
+            timeout=GROQ_REQUEST_TIMEOUT,
+            max_retries=0,
         )
-
-    def _get_next_available(self) -> Optional[dict]:
-        if not self.clients:
-            return None
-
-        for _ in range(len(self.clients)):
-            idx = self.current_index % len(self.clients)
-            self.current_index += 1
-            client_info = self.clients[idx]
-            if self._is_available(client_info):
-                return client_info
-
-        for client_info in self.clients:
-            if self._is_available(client_info):
-                return client_info
-
-        return None
-
-    def _is_quota_error(self, error: Exception, status_code: Optional[int]) -> bool:
-        error_str = str(error).lower()
-        if status_code == 402 or status_code == 429:
-            return True
-        quota_indicators = ["quota", "credit", "balance", "insufficient", "rate limit", "too many"]
-        for ind in quota_indicators:
-            if ind in error_str:
-                return True
-        return False
+        logger.info(f"✅ تم تهيئة عميل Groq (model: {GROQ_MODEL})")
 
     def _format_conversation_history(self, history: List[Dict[str, str]]) -> List[Dict[str, str]]:
         formatted = []
@@ -1929,8 +1823,8 @@ class MultiKeyOpenRouterClient:
         temperature: float = 0.7,
         max_tokens: int = 800,
     ) -> Optional[str]:
-        if not self.clients:
-            logger.error("❌ لا توجد مفاتيح OpenRouter متاحة.")
+        if not self.client:
+            logger.error("❌ Groq client غير مهيأ (لا يوجد API key).")
             return None
 
         formatted_history = self._format_conversation_history(conversation_history)
@@ -1939,87 +1833,50 @@ class MultiKeyOpenRouterClient:
         messages.extend(formatted_history)
         messages.append({"role": "user", "content": user_message})
 
-        extra_headers = {}
-        site_url = os.getenv("OPENROUTER_SITE_URL")
-        app_name = os.getenv("OPENROUTER_APP_NAME")
-        if site_url:
-            extra_headers["HTTP-Referer"] = site_url
-        if app_name:
-            extra_headers["X-Title"] = app_name
+        try:
+            logger.info("🔄 إرسال طلب إلى Groq...")
+            response = await self.client.chat.completions.create(
+                model=GROQ_MODEL,
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+            )
 
-        tried_indices = set()
-        max_attempts = len(self.clients) * 2
+            content = None
+            if response and response.choices and len(response.choices) > 0:
+                if response.choices[0].message:
+                    content = response.choices[0].message.content
 
-        for _ in range(max_attempts):
-            client_info = self._get_next_available()
-            if not client_info:
-                logger.warning("⚠️ لا توجد مفاتيح OpenRouter متاحة حالياً.")
-                break
+            if content is not None and isinstance(content, str) and content.strip():
+                logger.info("✅ Groq ردّ بنجاح.")
+                return content.strip()
+            else:
+                logger.warning("⚠️ Groq أعاد محتوى فارغاً.")
+                return None
 
-            if client_info["index"] in tried_indices:
-                continue
-            tried_indices.add(client_info["index"])
+        except asyncio.TimeoutError:
+            logger.error("⏱️ Groq انتهى وقت الانتظار (Timeout).")
+            return None
 
-            try:
-                logger.info(f"🔄 إرسال طلب إلى OpenRouter باستخدام المفتاح #{client_info['index']}...")
-                response = await client_info["client"].chat.completions.create(
-                    model=OPENROUTER_MODEL,
-                    messages=messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    extra_headers=extra_headers,
-                )
+        except Exception as e:
+            # تسجيل آمن: فقط status code ونوع الاستثناء. لا نطبع e نفسه لأنه قد يحتوي على معلومات حساسة.
+            status_code = None
+            if hasattr(e, 'status_code'):
+                status_code = e.status_code
+            elif hasattr(e, 'code'):
+                status_code = e.code
+            elif '429' in str(e):
+                status_code = 429
+            elif '401' in str(e):
+                status_code = 401
+            elif '403' in str(e):
+                status_code = 403
 
-                content = None
-                if response and response.choices and len(response.choices) > 0:
-                    if response.choices[0].message:
-                        content = response.choices[0].message.content
-
-                if content is not None and isinstance(content, str) and content.strip():
-                    logger.info(f"✅ المفتاح #{client_info['index']} ردّ بنجاح.")
-                    client_info["status"] = "healthy"
-                    client_info["cooldown_until"] = 0
-                    client_info["fail_count"] = 0
-                    return content.strip()
-                else:
-                    logger.warning(f"⚠️ المفتاح #{client_info['index']} أعاد محتوى فارغاً.")
-                    continue
-
-            except asyncio.TimeoutError:
-                logger.error(f"⏱️ المفتاح #{client_info['index']} انتهى وقت الانتظار (Timeout).")
-                client_info["status"] = "cooldown"
-                client_info["cooldown_until"] = time.time() + 10
-                continue
-
-            except Exception as e:
-                status_code = None
-                if hasattr(e, 'status_code'):
-                    status_code = e.status_code
-                elif hasattr(e, 'code'):
-                    status_code = e.code
-                elif '402' in str(e).lower():
-                    status_code = 402
-                elif '429' in str(e).lower():
-                    status_code = 429
-
-                if self._is_quota_error(e, status_code):
-                    # P4 fix: نستخرج Retry-After (إن وُجد) ونستخدمه بدل cooldown الثابت.
-                    # نسجّل فقط: status_code + retry_after + key index. لا secrets.
-                    retry_after = self._extract_retry_after(e)
-                    logger.warning(
-                        f"🚦 المفتاح #{client_info['index']} فشل بسبب نفاذ الرصيد/التقييد "
-                        f"(status={status_code}, retry_after={retry_after if retry_after is not None else 'absent'})."
-                    )
-                    self._mark_failed(client_info, retry_after=retry_after)
-                    continue
-                else:
-                    logger.error(f"❌ المفتاح #{client_info['index']} فشل: {e}")
-                    client_info["status"] = "cooldown"
-                    client_info["cooldown_until"] = time.time() + 10
-                    continue
-
-        logger.error("❌ فشلت جميع محاولات الاتصال بـ OpenRouter (جميع المفاتيح).")
-        return None
+            logger.error(
+                f"❌ Groq request failed (status={status_code if status_code is not None else 'unknown'}, "
+                f"type={type(e).__name__})."
+            )
+            return None
 
 # ============================================================
 # 14. نظام التعديل (ModerationSystem) - مطور بالكامل
@@ -2423,7 +2280,7 @@ class ZaboorBot(commands.Bot):
         intents.members = True
         super().__init__(command_prefix="!", intents=intents)
 
-        self.ai_client = MultiKeyOpenRouterClient()
+        self.ai_client = GroqClient()
         self.memory = ConversationMemory()
         self.mood_manager = MoodManager()
         self.user_cooldowns: Dict[str, float] = {}
@@ -2531,11 +2388,11 @@ class ZaboorBot(commands.Bot):
     async def on_ready(self):
         logger.info(f"✅ {BOT_NAME} is online!")
         logger.info(f"Logged in as {self.user} (ID: {self.user.id})")
-        logger.info(f"OpenRouter model: {OPENROUTER_MODEL}")
+        logger.info(f"Groq model: {GROQ_MODEL}")
         logger.info(f"👤 Creator: {CREATOR_NAME} ({CREATOR_DISCORD_USERNAME})")
         logger.info(f"🏠 Server: {SERVER_NAME}")
-        if hasattr(self.ai_client, 'clients'):
-            logger.info(f"🔑 عدد مفاتيح OpenRouter المحملة: {len(self.ai_client.clients)}")
+        groq_configured = getattr(self.ai_client, 'client', None) is not None
+        logger.info(f"🔑 Groq API configured: {'yes' if groq_configured else 'no'}")
         activity = discord.Game(name="🎮 | /zaboor")
         await self.change_presence(activity=activity)
 
@@ -3531,19 +3388,19 @@ class ZaboorBot(commands.Bot):
 
         user_message_with_name = f"[{user_display_name}]: {user_message}"
 
-        # استدعاء الـ AI
+        # استدعاء الـ AI (Groq)
         raw_response = await self.ai_client.ask(
             system_prompt=system_prompt,
             conversation_history=history,
             user_message=user_message_with_name,
         )
 
-        # P5 fix: تفريق واضح بين نجاح OpenRouter وفشله. لا نطبع "Successfully processed" إلا عند النجاح.
+        # P5 fix: تفريق واضح بين نجاح Groq وفشله. لا نطبع "Successfully processed" إلا عند النجاح.
         ai_succeeded = bool(isinstance(raw_response, str) and raw_response.strip())
         if ai_succeeded:
-            logger.info(f"[AI] OpenRouter request succeeded for message ID: {message.id}")
+            logger.info(f"[AI] Groq request succeeded for message ID: {message.id}")
         else:
-            logger.warning(f"[AI] OpenRouter failed for all available keys; fallback response will be used for message ID: {message.id}")
+            logger.warning(f"[AI] Groq request failed; fallback response will be used for message ID: {message.id}")
 
         # تنقية الرد
         response = self._sanitize_response(raw_response, guild_id)
@@ -3797,7 +3654,7 @@ class ZaboorBot(commands.Bot):
                 if response:
                     welcome_msg = self._sanitize_response(response, member.guild.id)
             except Exception as e:
-                logger.warning(f"Failed to generate welcome via OpenRouter: {e}")
+                logger.warning(f"Failed to generate welcome via Groq: {e}")
 
         await channel.send(welcome_msg)
 
