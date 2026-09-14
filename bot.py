@@ -847,6 +847,16 @@ class SecurityManager:
         current_guild = None
         current_channel = None
 
+        # P1 fix: helper داخلي لالتزام حفظ الـ channel السابق قبل بدء channel جديد
+        # أو قبل الانتقال إلى guild آخر أو عند نهاية الملف. يحافظ على format الملف كما هو.
+        def _commit_current_channel():
+            if current_channel is not None and current_guild is not None and 'id' in current_channel:
+                channel_id = current_channel['id']
+                self.private_channels[current_guild][channel_id] = {
+                    'type': current_channel.get('type', 'PRIVATE'),
+                    'level': current_channel.get('level', 'STRICT')
+                }
+
         for line in lines:
             line = line.strip()
             if not line or line.startswith('#'):
@@ -854,6 +864,8 @@ class SecurityManager:
 
             guild_match = re.match(r'^\[GUILD:\s*(\d+)\]$', line)
             if guild_match:
+                # P1 fix: احفظ الـ channel السابق (إن وُجد) قبل تغيير الـ guild.
+                _commit_current_channel()
                 current_guild = int(guild_match.group(1))
                 if current_guild not in self.private_channels:
                     self.private_channels[current_guild] = {}
@@ -861,6 +873,8 @@ class SecurityManager:
                 continue
 
             if line.startswith('CHANNEL:'):
+                # P1 fix: احفظ الـ channel السابق (إن وُجد) قبل بدء channel جديد.
+                _commit_current_channel()
                 current_channel = {}
                 continue
 
@@ -881,24 +895,8 @@ class SecurityManager:
                     current_channel['level'] = level_match.group(1).upper()
                     continue
 
-                if line == '' or line.startswith('CHANNEL:') or line.startswith('[GUILD:'):
-                    if current_channel and 'id' in current_channel:
-                        channel_id = current_channel['id']
-                        self.private_channels[current_guild][channel_id] = {
-                            'type': current_channel.get('type', 'PRIVATE'),
-                            'level': current_channel.get('level', 'STRICT')
-                        }
-                    if line.startswith('CHANNEL:'):
-                        current_channel = {}
-                    else:
-                        current_channel = None
-
-        if current_channel and current_guild is not None and 'id' in current_channel:
-            channel_id = current_channel['id']
-            self.private_channels[current_guild][channel_id] = {
-                'type': current_channel.get('type', 'PRIVATE'),
-                'level': current_channel.get('level', 'STRICT')
-            }
+        # P1 fix: احفظ آخر channel في الملف.
+        _commit_current_channel()
 
         logger.info(f"✅ تم تحميل {sum(len(v) for v in self.private_channels.values())} قناة خاصة من {PRIVATE_CHANNELS_FILE}")
 
@@ -1838,11 +1836,49 @@ class MultiKeyOpenRouterClient:
             return False
         return True
 
-    def _mark_failed(self, client_info: dict):
+    # P4 fix: استخراج Retry-After من خطأ OpenRouter بأمان.
+    # لا يُعيد أي secret. bounds: 5s → 600s.
+    def _extract_retry_after(self, error: Exception) -> Optional[int]:
+        try:
+            response = getattr(error, 'response', None)
+            if response is None:
+                return None
+            headers = getattr(response, 'headers', None)
+            if not headers:
+                return None
+            retry_after = None
+            try:
+                retry_after = headers.get('Retry-After') or headers.get('retry-after')
+            except Exception:
+                return None
+            if retry_after is None:
+                return None
+            try:
+                value = int(float(retry_after))
+            except (ValueError, TypeError):
+                return None
+            if value < 5:
+                value = 5
+            elif value > 600:
+                value = 600
+            return value
+        except Exception:
+            return None
+
+    # P4 fix: توقيع موسّع مع retry_after. السلوك الافتراضي محفوظ عند غياب retry_after.
+    def _mark_failed(self, client_info: dict, retry_after: Optional[int] = None):
+        if retry_after is not None:
+            cooldown = retry_after
+        else:
+            cooldown = OPENROUTER_KEY_COOLDOWN
         client_info["status"] = "cooldown"
-        client_info["cooldown_until"] = time.time() + OPENROUTER_KEY_COOLDOWN
+        client_info["cooldown_until"] = time.time() + cooldown
         client_info["fail_count"] += 1
-        logger.warning(f"⏳ المفتاح #{client_info['index']} تم وضعه في هدنة لمدة {OPENROUTER_KEY_COOLDOWN} ثانية.")
+        # P4 fix: تسجيل status/key index/retry-after فقط — لا secrets.
+        logger.warning(
+            f"⏳ المفتاح #{client_info['index']} تم وضعه في هدنة لمدة {cooldown} ثانية "
+            f"(retry_after={'present' if retry_after is not None else 'absent'})."
+        )
 
     def _get_next_available(self) -> Optional[dict]:
         if not self.clients:
@@ -1967,8 +2003,14 @@ class MultiKeyOpenRouterClient:
                     status_code = 429
 
                 if self._is_quota_error(e, status_code):
-                    logger.warning(f"🚦 المفتاح #{client_info['index']} فشل بسبب نفاذ الرصيد/التقييد (خطأ {status_code}).")
-                    self._mark_failed(client_info)
+                    # P4 fix: نستخرج Retry-After (إن وُجد) ونستخدمه بدل cooldown الثابت.
+                    # نسجّل فقط: status_code + retry_after + key index. لا secrets.
+                    retry_after = self._extract_retry_after(e)
+                    logger.warning(
+                        f"🚦 المفتاح #{client_info['index']} فشل بسبب نفاذ الرصيد/التقييد "
+                        f"(status={status_code}, retry_after={retry_after if retry_after is not None else 'absent'})."
+                    )
+                    self._mark_failed(client_info, retry_after=retry_after)
                     continue
                 else:
                     logger.error(f"❌ المفتاح #{client_info['index']} فشل: {e}")
@@ -3490,14 +3532,21 @@ class ZaboorBot(commands.Bot):
         user_message_with_name = f"[{user_display_name}]: {user_message}"
 
         # استدعاء الـ AI
-        response = await self.ai_client.ask(
+        raw_response = await self.ai_client.ask(
             system_prompt=system_prompt,
             conversation_history=history,
             user_message=user_message_with_name,
         )
 
+        # P5 fix: تفريق واضح بين نجاح OpenRouter وفشله. لا نطبع "Successfully processed" إلا عند النجاح.
+        ai_succeeded = bool(isinstance(raw_response, str) and raw_response.strip())
+        if ai_succeeded:
+            logger.info(f"[AI] OpenRouter request succeeded for message ID: {message.id}")
+        else:
+            logger.warning(f"[AI] OpenRouter failed for all available keys; fallback response will be used for message ID: {message.id}")
+
         # تنقية الرد
-        response = self._sanitize_response(response, guild_id)
+        response = self._sanitize_response(raw_response, guild_id)
 
         # إضافة رد المساعد إلى الذاكرة
         self.memory.add_message(guild_id, channel_id, user_id_conv, "assistant", response)
@@ -3529,7 +3578,8 @@ class ZaboorBot(commands.Bot):
                 self._processed_message_ids.clear()
             self._processed_message_ids.add(message.id)
 
-        logger.info(f"[AI] Successfully processed message ID: {message.id}")
+        # P5 fix: log نهائي محايد يوضح الحالة الفعلية بدل "Successfully processed".
+        logger.info(f"[AI] Message processing completed (ai_succeeded={ai_succeeded}) for message ID: {message.id}")
 
     # ============================================================
     # معالجة الرسائل (on_message) - تم تعديلها للاستخدام المتزامن
@@ -3557,6 +3607,59 @@ class ZaboorBot(commands.Bot):
         if content in ['?', '؟', '.']:
             logger.info(f"[FILTER] Ignored punctuation-only message from {message.author}")
             return
+
+        # P2 fix: moderation أصبحت مستقلة تماماً عن should_respond.
+        # تُفحص كل رسالة (بعد الفلاتر) بغض النظر إن كانت ستستدعي AI أم لا.
+        # P3 fix: دعم action="warn" بإرسال تحذير reply في القناة (بأقل تغيير ممكن، بدون DB schema جديد).
+        if MODERATION_ENABLED:
+            moderation_result = await self.moderation.moderate_message(message)
+            if moderation_result:
+                moderation_action = moderation_result.get("action")
+                if moderation_action == "timeout":
+                    target = moderation_result.get("target")
+                    if target and isinstance(target, discord.Member):
+                        duration = moderation_result.get("duration", TIMEOUT_DURATION_MINUTES)
+                        success = await self.moderation.apply_timeout(
+                            target,
+                            moderation_result["reason"],
+                            duration
+                        )
+                        if success:
+                            try:
+                                await message.channel.send(
+                                    f"🛡️ {target.mention} تم وضعه في Timeout لمدة {duration} دقيقة بسبب: {moderation_result['reason']}",
+                                    reference=message,
+                                    mention_author=False
+                                )
+                            except Exception as e:
+                                logger.error(f"Failed to send timeout notice: {e}")
+                            # تحديث المزاج بسبب المخالفة
+                            self.mood_manager.update_from_text(content, is_moderation_violation=True, bot_user_id=self.user.id, message=message)
+                        else:
+                            try:
+                                await message.channel.send(
+                                    "⚠️ لم أتمكن من تطبيق Timeout على العضو، قد لا أملك الصلاحيات الكافية أو أن العضو أعلى مني في الترتيب.",
+                                    reference=message,
+                                    mention_author=False
+                                )
+                            except Exception as e:
+                                logger.error(f"Failed to send timeout failure notice: {e}")
+                        # Timeout stops further processing (same behavior as before).
+                        return
+                elif moderation_action == "warn":
+                    # P3 fix: تنفيذ warning reply فقط، بدون إيقاف الـ flow.
+                    # لا ننشئ نظام warnings جديد، ولا نغيّر DB schema.
+                    # الـ logging الحالي (_log_moderation_event) خاص بـ timeout، لذا لا نلمسه.
+                    try:
+                        await message.channel.send(
+                            f"⚠️ {message.author.mention}، انتبه لألفاظك. تم تسجيل تحذير لك.",
+                            reference=message,
+                            mention_author=False
+                        )
+                    except discord.Forbidden:
+                        logger.warning(f"Forbidden: cannot send warning reply in channel {message.channel.id}")
+                    except Exception as e:
+                        logger.error(f"Failed to send warning reply: {e}")
 
         # تحديد ما إذا كان يجب الرد
         should_respond = False
@@ -3601,36 +3704,6 @@ class ZaboorBot(commands.Bot):
         # تحديث مؤقت الفاصل
         if should_respond:
             self._reset_conversation_timer(message.channel.id)
-
-        # التعديل
-        moderation_result = None
-        if MODERATION_ENABLED and should_respond:
-            moderation_result = await self.moderation.moderate_message(message)
-            if moderation_result:
-                if moderation_result["action"] == "timeout":
-                    target = moderation_result.get("target")
-                    if target and isinstance(target, discord.Member):
-                        duration = moderation_result.get("duration", TIMEOUT_DURATION_MINUTES)
-                        success = await self.moderation.apply_timeout(
-                            target,
-                            moderation_result["reason"],
-                            duration
-                        )
-                        if success:
-                            await message.channel.send(
-                                f"🛡️ {target.mention} تم وضعه في Timeout لمدة {duration} دقيقة بسبب: {moderation_result['reason']}",
-                                reference=message,
-                                mention_author=False
-                            )
-                            # تحديث المزاج بسبب المخالفة
-                            self.mood_manager.update_from_text(content, is_moderation_violation=True, bot_user_id=self.user.id, message=message)
-                        else:
-                            await message.channel.send(
-                                "⚠️ لم أتمكن من تطبيق Timeout على العضو، قد لا أملك الصلاحيات الكافية أو أن العضو أعلى مني في الترتيب.",
-                                reference=message,
-                                mention_author=False
-                            )
-                        return
 
         if not should_respond:
             await self.process_commands(message)
@@ -4411,8 +4484,7 @@ async def main():
     except KeyboardInterrupt:
         logger.info("🛑 إيقاف البوت بواسطة المستخدم.")
     finally:
-        if bot.db:
-            await bot.db.close()
+        # P9 fix: إزالة db.close() المكررة — bot.close() يتولى إغلاق DB pool.
         await bot.close()
 
 if __name__ == "__main__":
