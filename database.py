@@ -1,382 +1,631 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-
 """
-طبقة PostgreSQL لإدارة ملفات تعريف المستخدمين (User Profiles).
-تستبدل عمليات JSON بقراءة/كتابة آمنة وغير حاجبة (async) باستخدام asyncpg.
+PostgreSQL (Neon) database layer for Za3bour.
+- asyncpg connection pool
+- Same public interface as before: get_user_profile, save_user_profile,
+  update_user_profile_basic, delete_user_profile, search_user_by_name, migrate_from_json
+- New tables for Memory v2 and Mood v2:
+    user_memories, user_interests, user_preferences,
+    user_recent_topics, user_mood_state
 """
 
 import os
 import json
 import logging
-import asyncpg
 from typing import Dict, List, Optional, Any, Tuple
 from datetime import datetime, timezone
+
+import asyncpg
 
 logger = logging.getLogger(__name__)
 
 
 class UserProfileDB:
-    """مدير قاعدة بيانات PostgreSQL لملفات تعريف المستخدمين."""
+    """PostgreSQL manager for user profiles, memory, and mood state."""
 
     def __init__(self):
-        self.pool = None
+        self.pool: Optional[asyncpg.Pool] = None
         self.database_url = os.getenv("DATABASE_URL")
-        if not self.database_url:
-            logger.error("❌ DATABASE_URL environment variable is not configured.")
-            raise ValueError("DATABASE_URL environment variable is not configured.")
 
     async def connect(self):
-        """إنشاء تجمع اتصالات (Connection Pool) بقاعدة البيانات."""
+        if not self.database_url:
+            logger.error("❌ DATABASE_URL missing; DB disabled.")
+            self.pool = None
+            return
+        if self.pool is not None:
+            return
         try:
             self.pool = await asyncpg.create_pool(
-                self.database_url,
+                dsn=self.database_url,
                 min_size=1,
                 max_size=10,
-                command_timeout=60
+                command_timeout=30,
             )
             await self._init_tables()
-            logger.info("✅ PostgreSQL connected successfully.")
+            logger.info("✅ PostgreSQL pool initialized.")
         except Exception as e:
-            logger.error(f"❌ Failed to connect to PostgreSQL: {e}")
+            logger.error(f"❌ Failed to connect to PostgreSQL: {type(e).__name__}")
+            self.pool = None
             raise
 
-    async def _init_tables(self):
-        """إنشاء الجدول إذا لم يكن موجوداً (مع استخدام JSONB للحقول المرنة)."""
-        async with self.pool.acquire() as conn:
-            await conn.execute("""
-                CREATE TABLE IF NOT EXISTS user_profiles (
-                    guild_id BIGINT NOT NULL,
-                    user_id BIGINT NOT NULL,
-                    username TEXT,
-                    display_name TEXT,
-                    first_seen TIMESTAMPTZ NOT NULL,
-                    last_seen TIMESTAMPTZ NOT NULL,
-                    interaction_count INT NOT NULL DEFAULT 0,
-                    interests JSONB DEFAULT '[]'::jsonb,
-                    preferences JSONB DEFAULT '{}'::jsonb,
-                    communication_style TEXT DEFAULT 'normal',
-                    known_topics JSONB DEFAULT '[]'::jsonb,
-                    notes JSONB DEFAULT '[]'::jsonb,
-                    summary TEXT DEFAULT '',
-                    games JSONB DEFAULT '[]'::jsonb,
-                    movie_preferences JSONB DEFAULT '[]'::jsonb,
-                    recent_topics JSONB DEFAULT '[]'::jsonb,
-                    problem_history JSONB DEFAULT '[]'::jsonb,
-                    moderation_history JSONB DEFAULT '[]'::jsonb,
-                    PRIMARY KEY (guild_id, user_id)
-                );
-            """)
-            # إنشاء فهرس لتسريع البحث بالاسم
-            await conn.execute("CREATE INDEX IF NOT EXISTS idx_username ON user_profiles (username);")
-            await conn.execute("CREATE INDEX IF NOT EXISTS idx_display_name ON user_profiles (display_name);")
-            logger.debug("✅ Table and indexes for user_profiles are ready.")
-
     async def close(self):
-        """إغلاق تجمع الاتصالات بشكل آمن."""
-        if self.pool:
-            await self.pool.close()
-            logger.info("🔒 PostgreSQL connection pool closed.")
+        if self.pool is not None:
+            try:
+                await self.pool.close()
+                logger.info("🔒 PostgreSQL pool closed.")
+            except Exception as e:
+                logger.error(f"Error closing pool: {type(e).__name__}")
+            finally:
+                self.pool = None
 
-    # ============================================================
-    # دوال مساعدة لتحويل البيانات بين JSON و JSONB
-    # ============================================================
+    async def _init_tables(self):
+        if self.pool is None:
+            return
+        ddl = """
+        CREATE TABLE IF NOT EXISTS user_profiles (
+            guild_id BIGINT NOT NULL,
+            user_id BIGINT NOT NULL,
+            username TEXT,
+            display_name TEXT,
+            preferred_name TEXT,
+            first_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            interaction_count INTEGER NOT NULL DEFAULT 0,
+            communication_style TEXT NOT NULL DEFAULT 'normal',
+            summary TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY (guild_id, user_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_user_profiles_username
+            ON user_profiles (LOWER(username));
+        CREATE INDEX IF NOT EXISTS idx_user_profiles_display_name
+            ON user_profiles (LOWER(display_name));
 
-    def _to_jsonb(self, value):
-        """تحويل قيمة (قائمة/قاموس) إلى JSONB للقاعدة."""
-        if value is None:
-            return None
-        if isinstance(value, (list, dict)):
-            return json.dumps(value)
-        return value
+        CREATE TABLE IF NOT EXISTS user_memories (
+            id BIGSERIAL PRIMARY KEY,
+            guild_id BIGINT NOT NULL,
+            user_id BIGINT NOT NULL,
+            category TEXT NOT NULL DEFAULT 'general',
+            fact TEXT NOT NULL,
+            confidence REAL NOT NULL DEFAULT 0.5,
+            importance REAL NOT NULL DEFAULT 0.5,
+            active BOOLEAN NOT NULL DEFAULT TRUE,
+            source TEXT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS idx_user_memories_user
+            ON user_memories (guild_id, user_id, active);
+        CREATE UNIQUE INDEX IF NOT EXISTS uniq_user_memories_fact
+            ON user_memories (guild_id, user_id, LOWER(fact));
 
-    def _from_jsonb(self, value):
-        """تحويل JSONB من القاعدة إلى كائن Python (قائمة/قاموس)."""
-        if value is None:
-            return None
+        CREATE TABLE IF NOT EXISTS user_interests (
+            guild_id BIGINT NOT NULL,
+            user_id BIGINT NOT NULL,
+            interest TEXT NOT NULL,
+            confidence REAL NOT NULL DEFAULT 0.5,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (guild_id, user_id, interest)
+        );
+
+        CREATE TABLE IF NOT EXISTS user_preferences (
+            guild_id BIGINT NOT NULL,
+            user_id BIGINT NOT NULL,
+            pref_key TEXT NOT NULL,
+            pref_value TEXT NOT NULL,
+            confidence REAL NOT NULL DEFAULT 0.5,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (guild_id, user_id, pref_key)
+        );
+
+        CREATE TABLE IF NOT EXISTS user_recent_topics (
+            id BIGSERIAL PRIMARY KEY,
+            guild_id BIGINT NOT NULL,
+            user_id BIGINT NOT NULL,
+            topic TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS idx_recent_topics_user
+            ON user_recent_topics (guild_id, user_id, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS user_mood_state (
+            guild_id BIGINT NOT NULL,
+            user_id BIGINT NOT NULL,
+            interaction_state TEXT NOT NULL DEFAULT 'neutral',
+            recent_sentiment REAL NOT NULL DEFAULT 0.0,
+            affinity REAL NOT NULL DEFAULT 0.0,
+            last_updated TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (guild_id, user_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS moderation_events (
+            id BIGSERIAL PRIMARY KEY,
+            guild_id BIGINT NOT NULL,
+            user_id BIGINT NOT NULL,
+            timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            reason TEXT,
+            duration_minutes INTEGER DEFAULT 0,
+            severity INTEGER DEFAULT 0,
+            action TEXT,
+            executed BOOLEAN DEFAULT FALSE,
+            error TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_moderation_user
+            ON moderation_events (guild_id, user_id, timestamp DESC);
+        """
+        async with self.pool.acquire() as conn:
+            await conn.execute(ddl)
+        logger.info("✅ Database schema ready.")
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _as_dt(value) -> datetime:
+        if isinstance(value, datetime):
+            return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
         if isinstance(value, str):
             try:
-                return json.loads(value)
-            except:
-                return value
-        return value
+                return datetime.fromisoformat(value.replace('Z', '+00:00'))
+            except Exception:
+                return datetime.now(timezone.utc)
+        return datetime.now(timezone.utc)
 
-    # ============================================================
-    # العمليات الأساسية
-    # ============================================================
-
+    # ------------------------------------------------------------------
+    # Profile operations
+    # ------------------------------------------------------------------
     async def get_user_profile(self, guild_id: int, user_id: int) -> Optional[Dict[str, Any]]:
-        """استرجاع ملف تعريف مستخدم من قاعدة البيانات."""
-        if not self.pool:
-            logger.error("Database pool is not initialized.")
+        if self.pool is None:
             return None
         try:
             async with self.pool.acquire() as conn:
                 row = await conn.fetchrow(
-                    """SELECT * FROM user_profiles
-                       WHERE guild_id = $1 AND user_id = $2""",
+                    "SELECT * FROM user_profiles WHERE guild_id=$1 AND user_id=$2",
                     guild_id, user_id
                 )
-                if not row:
-                    return None
-                # تحويل الأعمدة JSONB إلى كائنات Python
-                profile = dict(row)
-                for col in ['interests', 'preferences', 'known_topics', 'notes',
-                            'games', 'movie_preferences', 'recent_topics',
-                            'problem_history', 'moderation_history']:
-                    if col in profile and profile[col] is not None:
-                        profile[col] = self._from_jsonb(profile[col])
-                return profile
+                return dict(row) if row else None
         except Exception as e:
-            logger.error(f"Error fetching profile for {guild_id}:{user_id}: {e}")
+            logger.error(f"get_user_profile error: {type(e).__name__}")
             return None
 
     async def save_user_profile(self, guild_id: int, user_id: int, profile: Dict[str, Any]) -> bool:
-        """حفظ ملف تعريف مستخدم (إدراج أو تحديث)."""
-        if not self.pool:
-            logger.error("Database pool is not initialized.")
+        if self.pool is None:
             return False
-
-        # تطبيع البيانات
-        def norm(val):
-            if isinstance(val, (list, dict)):
-                return self._to_jsonb(val)
-            return val
-
-        # تحويل الحقول إلى JSONB
-        interests = norm(profile.get('interests', []))
-        preferences = norm(profile.get('preferences', {}))
-        known_topics = norm(profile.get('known_topics', []))
-        notes = norm(profile.get('notes', []))
-        games = norm(profile.get('games', []))
-        movie_preferences = norm(profile.get('movie_preferences', []))
-        recent_topics = norm(profile.get('recent_topics', []))
-        problem_history = norm(profile.get('problem_history', []))
-        moderation_history = norm(profile.get('moderation_history', []))
-
         try:
             async with self.pool.acquire() as conn:
-                await conn.execute("""
-                    INSERT INTO user_profiles (
-                        guild_id, user_id, username, display_name,
-                        first_seen, last_seen, interaction_count,
-                        interests, preferences, communication_style,
-                        known_topics, notes, summary,
-                        games, movie_preferences, recent_topics,
-                        problem_history, moderation_history
-                    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+                await conn.execute(
+                    """
+                    INSERT INTO user_profiles
+                        (guild_id, user_id, username, display_name, preferred_name,
+                         first_seen, last_seen, interaction_count,
+                         communication_style, summary)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
                     ON CONFLICT (guild_id, user_id) DO UPDATE SET
                         username = EXCLUDED.username,
                         display_name = EXCLUDED.display_name,
+                        preferred_name = COALESCE(EXCLUDED.preferred_name, user_profiles.preferred_name),
                         last_seen = EXCLUDED.last_seen,
                         interaction_count = EXCLUDED.interaction_count,
-                        interests = EXCLUDED.interests,
-                        preferences = EXCLUDED.preferences,
                         communication_style = EXCLUDED.communication_style,
-                        known_topics = EXCLUDED.known_topics,
-                        notes = EXCLUDED.notes,
-                        summary = EXCLUDED.summary,
-                        games = EXCLUDED.games,
-                        movie_preferences = EXCLUDED.movie_preferences,
-                        recent_topics = EXCLUDED.recent_topics,
-                        problem_history = EXCLUDED.problem_history,
-                        moderation_history = EXCLUDED.moderation_history
-                """,
+                        summary = EXCLUDED.summary
+                    """,
                     guild_id, user_id,
-                    profile.get('username'),
-                    profile.get('display_name'),
-                    profile.get('first_seen', datetime.now(timezone.utc)),
-                    profile.get('last_seen', datetime.now(timezone.utc)),
-                    profile.get('interaction_count', 0),
-                    interests, preferences,
-                    profile.get('communication_style', 'normal'),
-                    known_topics, notes,
-                    profile.get('summary', ''),
-                    games, movie_preferences, recent_topics,
-                    problem_history, moderation_history
+                    profile.get("username"),
+                    profile.get("display_name"),
+                    profile.get("preferred_name"),
+                    self._as_dt(profile.get("first_seen")),
+                    self._as_dt(profile.get("last_seen")),
+                    int(profile.get("interaction_count", 0)),
+                    profile.get("communication_style", "normal"),
+                    profile.get("summary", ""),
                 )
                 return True
         except Exception as e:
-            logger.error(f"Error saving profile for {guild_id}:{user_id}: {e}")
+            logger.error(f"save_user_profile error: {type(e).__name__}")
             return False
 
     async def update_user_profile_basic(self, guild_id: int, user_id: int,
                                         username: str = None, display_name: str = None):
-        """تحديث الحقول الأساسية (اسم المستخدم، اسم العرض، آخر ظهور، عدد التفاعلات)."""
-        # أولاً نحصل على الملف الشخصي الحالي أو ننشئ واحداً افتراضياً
-        profile = await self.get_user_profile(guild_id, user_id)
-        if not profile:
-            # إنشاء ملف تعريف جديد مع القيم الافتراضية
-            profile = {
-                "guild_id": guild_id,
-                "user_id": user_id,
-                "username": username,
-                "display_name": display_name or username,
-                "first_seen": datetime.now(timezone.utc),
-                "last_seen": datetime.now(timezone.utc),
-                "interaction_count": 1,
-                "interests": [],
-                "preferences": {},
-                "communication_style": "normal",
-                "known_topics": [],
-                "notes": [],
-                "summary": "",
-                "games": [],
-                "movie_preferences": [],
-                "recent_topics": [],
-                "problem_history": [],
-                "moderation_history": []
-            }
-        else:
-            # تحديث الحقول
-            if username:
-                profile['username'] = username
-            if display_name:
-                profile['display_name'] = display_name
-            profile['last_seen'] = datetime.now(timezone.utc)
-            profile['interaction_count'] = profile.get('interaction_count', 0) + 1
-
-        return await self.save_user_profile(guild_id, user_id, profile)
-
-    async def update_user_profile_with_interaction(self, guild_id: int, user_id: int,
-                                                   text: str, username: str = None, display_name: str = None):
-        """تحديث الملف الشخصي بناءً على تفاعل جديد (استخراج الاهتمامات والألعاب والموضوعات)."""
-        # نحصل على الملف الشخصي الحالي أو ننشئ واحداً جديداً
-        profile = await self.get_user_profile(guild_id, user_id)
-        if not profile:
-            profile = {
-                "guild_id": guild_id,
-                "user_id": user_id,
-                "username": username,
-                "display_name": display_name or username,
-                "first_seen": datetime.now(timezone.utc),
-                "last_seen": datetime.now(timezone.utc),
-                "interaction_count": 0,
-                "interests": [],
-                "preferences": {},
-                "communication_style": "normal",
-                "known_topics": [],
-                "notes": [],
-                "summary": "",
-                "games": [],
-                "movie_preferences": [],
-                "recent_topics": [],
-                "problem_history": [],
-                "moderation_history": []
-            }
-
-        # تحديث الحقول الأساسية
-        if username:
-            profile['username'] = username
-        if display_name:
-            profile['display_name'] = display_name
-        profile['last_seen'] = datetime.now(timezone.utc)
-        profile['interaction_count'] = profile.get('interaction_count', 0) + 1
-
-        # استخراج الاهتمامات من النص (نفس منطق bot.py الأصلي)
-        # لأسباب تتعلق بالاعتماديات، سنقوم بتنفيذ المنطق هنا بدلاً من استدعاء دوال bot
-        # وبدلاً من ذلك سنقوم بتمرير النص إلى bot لاستخراج الاهتمامات،
-        # لكن للتبسيط سأقوم بتنفيذ نسخة مبسطة هنا (لن نعيد اختراع العجلة).
-        # في الواقع، أفضل حل هو تعديل الدالة في bot لتأخذ profile مرجعياً.
-        # لكن نظراً لأننا نريد تغييرات قليلة، سنقوم بتعديل دوال bot نفسها لاستخدام db.
-
-        return await self.save_user_profile(guild_id, user_id, profile)
-
-    async def delete_user_profile(self, guild_id: int, user_id: int) -> bool:
-        """حذف ملف تعريف مستخدم."""
+        if self.pool is None:
+            return False
         try:
             async with self.pool.acquire() as conn:
                 await conn.execute(
-                    "DELETE FROM user_profiles WHERE guild_id = $1 AND user_id = $2",
-                    guild_id, user_id
+                    """
+                    INSERT INTO user_profiles (guild_id, user_id, username, display_name, interaction_count)
+                    VALUES ($1,$2,$3,$4,1)
+                    ON CONFLICT (guild_id, user_id) DO UPDATE SET
+                        username = COALESCE(EXCLUDED.username, user_profiles.username),
+                        display_name = COALESCE(EXCLUDED.display_name, user_profiles.display_name),
+                        last_seen = NOW(),
+                        interaction_count = user_profiles.interaction_count + 1
+                    """,
+                    guild_id, user_id, username, display_name,
                 )
                 return True
         except Exception as e:
-            logger.error(f"Error deleting profile for {guild_id}:{user_id}: {e}")
+            logger.error(f"update_user_profile_basic error: {type(e).__name__}")
+            return False
+
+    async def delete_user_profile(self, guild_id: int, user_id: int) -> bool:
+        if self.pool is None:
+            return False
+        try:
+            async with self.pool.acquire() as conn:
+                async with conn.transaction():
+                    for t in ("user_profiles", "user_memories", "user_interests",
+                              "user_preferences", "user_recent_topics",
+                              "user_mood_state", "moderation_events"):
+                        await conn.execute(
+                            f"DELETE FROM {t} WHERE guild_id=$1 AND user_id=$2",
+                            guild_id, user_id
+                        )
+                return True
+        except Exception as e:
+            logger.error(f"delete_user_profile error: {type(e).__name__}")
             return False
 
     async def search_user_by_name(self, guild_id: int, name: str) -> Optional[Tuple[int, Dict[str, Any]]]:
-        """البحث عن مستخدم بواسطة اسم المستخدم أو اسم العرض."""
-        if not name:
+        if self.pool is None or not name:
             return None
-        name_lower = name.lower().strip()
-        if not name_lower:
+        nl = name.lower().strip()
+        try:
+            async with self.pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    """
+                    SELECT * FROM user_profiles
+                    WHERE guild_id=$1
+                      AND (LOWER(username)=$2
+                           OR LOWER(display_name)=$2
+                           OR LOWER(preferred_name)=$2)
+                    LIMIT 1
+                    """,
+                    guild_id, nl,
+                )
+                return (row["user_id"], dict(row)) if row else None
+        except Exception as e:
+            logger.error(f"search_user_by_name error: {type(e).__name__}")
+            return None
+
+    # ------------------------------------------------------------------
+    # Memory v2
+    # ------------------------------------------------------------------
+    async def get_user_memories(self, guild_id: int, user_id: int, limit: int = 20) -> List[Dict[str, Any]]:
+        if self.pool is None:
+            return []
+        try:
+            async with self.pool.acquire() as conn:
+                rows = await conn.fetch(
+                    """
+                    SELECT category, fact, confidence, importance, updated_at
+                    FROM user_memories
+                    WHERE guild_id=$1 AND user_id=$2 AND active=TRUE
+                    ORDER BY importance DESC, updated_at DESC
+                    LIMIT $3
+                    """,
+                    guild_id, user_id, limit,
+                )
+                return [dict(r) for r in rows]
+        except Exception as e:
+            logger.error(f"get_user_memories error: {type(e).__name__}")
+            return []
+
+    async def save_user_memory(self, guild_id: int, user_id: int, category: str,
+                               fact: str, confidence: float = 0.5,
+                               importance: float = 0.5, source: str = "ai") -> bool:
+        if self.pool is None or not fact:
+            return False
+        fact = fact.strip()[:500]
+        if not fact:
+            return False
+        try:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO user_memories
+                        (guild_id, user_id, category, fact, confidence, importance, source, active)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,TRUE)
+                    ON CONFLICT (guild_id, user_id, LOWER(fact)) DO UPDATE SET
+                        category = EXCLUDED.category,
+                        confidence = GREATEST(user_memories.confidence, EXCLUDED.confidence),
+                        importance = GREATEST(user_memories.importance, EXCLUDED.importance),
+                        source = EXCLUDED.source,
+                        active = TRUE,
+                        updated_at = NOW()
+                    """,
+                    guild_id, user_id, category, fact, confidence, importance, source,
+                )
+                return True
+        except Exception as e:
+            logger.error(f"save_user_memory error: {type(e).__name__}")
+            return False
+
+    async def deactivate_memory(self, guild_id: int, user_id: int, fact_substring: str) -> bool:
+        if self.pool is None or not fact_substring:
+            return False
+        try:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    UPDATE user_memories SET active=FALSE, updated_at=NOW()
+                    WHERE guild_id=$1 AND user_id=$2 AND active=TRUE
+                      AND LOWER(fact) LIKE '%' || LOWER($3) || '%'
+                    """,
+                    guild_id, user_id, fact_substring,
+                )
+                return True
+        except Exception as e:
+            logger.error(f"deactivate_memory error: {type(e).__name__}")
+            return False
+
+    async def get_user_interests(self, guild_id: int, user_id: int, limit: int = 15) -> List[str]:
+        if self.pool is None:
+            return []
+        try:
+            async with self.pool.acquire() as conn:
+                rows = await conn.fetch(
+                    """
+                    SELECT interest FROM user_interests
+                    WHERE guild_id=$1 AND user_id=$2
+                    ORDER BY confidence DESC, updated_at DESC
+                    LIMIT $3
+                    """,
+                    guild_id, user_id, limit,
+                )
+                return [r["interest"] for r in rows]
+        except Exception as e:
+            logger.error(f"get_user_interests error: {type(e).__name__}")
+            return []
+
+    async def save_user_interest(self, guild_id: int, user_id: int,
+                                 interest: str, confidence: float = 0.6) -> bool:
+        if self.pool is None or not interest:
+            return False
+        interest = interest.strip().lower()[:80]
+        if not interest:
+            return False
+        try:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO user_interests (guild_id, user_id, interest, confidence)
+                    VALUES ($1,$2,$3,$4)
+                    ON CONFLICT (guild_id, user_id, interest) DO UPDATE SET
+                        confidence = GREATEST(user_interests.confidence, EXCLUDED.confidence),
+                        updated_at = NOW()
+                    """,
+                    guild_id, user_id, interest, confidence,
+                )
+                return True
+        except Exception as e:
+            logger.error(f"save_user_interest error: {type(e).__name__}")
+            return False
+
+    async def get_user_preferences(self, guild_id: int, user_id: int) -> Dict[str, str]:
+        if self.pool is None:
+            return {}
+        try:
+            async with self.pool.acquire() as conn:
+                rows = await conn.fetch(
+                    """
+                    SELECT pref_key, pref_value FROM user_preferences
+                    WHERE guild_id=$1 AND user_id=$2
+                    ORDER BY confidence DESC, updated_at DESC
+                    LIMIT 20
+                    """,
+                    guild_id, user_id,
+                )
+                return {r["pref_key"]: r["pref_value"] for r in rows}
+        except Exception as e:
+            logger.error(f"get_user_preferences error: {type(e).__name__}")
+            return {}
+
+    async def save_user_preference(self, guild_id: int, user_id: int,
+                                   key: str, value: str,
+                                   confidence: float = 0.6) -> bool:
+        if self.pool is None or not key or not value:
+            return False
+        key = key.strip().lower()[:60]
+        value = value.strip()[:200]
+        if not key or not value:
+            return False
+        try:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO user_preferences
+                        (guild_id, user_id, pref_key, pref_value, confidence)
+                    VALUES ($1,$2,$3,$4,$5)
+                    ON CONFLICT (guild_id, user_id, pref_key) DO UPDATE SET
+                        pref_value = EXCLUDED.pref_value,
+                        confidence = GREATEST(user_preferences.confidence, EXCLUDED.confidence),
+                        updated_at = NOW()
+                    """,
+                    guild_id, user_id, key, value, confidence,
+                )
+                return True
+        except Exception as e:
+            logger.error(f"save_user_preference error: {type(e).__name__}")
+            return False
+
+    async def get_recent_topics(self, guild_id: int, user_id: int, limit: int = 5) -> List[str]:
+        if self.pool is None:
+            return []
+        try:
+            async with self.pool.acquire() as conn:
+                rows = await conn.fetch(
+                    """
+                    SELECT topic FROM user_recent_topics
+                    WHERE guild_id=$1 AND user_id=$2
+                    ORDER BY created_at DESC LIMIT $3
+                    """,
+                    guild_id, user_id, limit,
+                )
+                seen, out = set(), []
+                for r in rows:
+                    t = r["topic"]
+                    if t not in seen:
+                        seen.add(t)
+                        out.append(t)
+                return out
+        except Exception as e:
+            logger.error(f"get_recent_topics error: {type(e).__name__}")
+            return []
+
+    async def add_recent_topic(self, guild_id: int, user_id: int, topic: str) -> bool:
+        if self.pool is None or not topic:
+            return False
+        topic = topic.strip().lower()[:60]
+        if not topic:
+            return False
+        try:
+            async with self.pool.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute(
+                        "INSERT INTO user_recent_topics (guild_id, user_id, topic) VALUES ($1,$2,$3)",
+                        guild_id, user_id, topic,
+                    )
+                    await conn.execute(
+                        """
+                        DELETE FROM user_recent_topics
+                        WHERE guild_id=$1 AND user_id=$2
+                          AND id NOT IN (
+                            SELECT id FROM user_recent_topics
+                            WHERE guild_id=$1 AND user_id=$2
+                            ORDER BY created_at DESC LIMIT 10
+                          )
+                        """,
+                        guild_id, user_id,
+                    )
+                return True
+        except Exception as e:
+            logger.error(f"add_recent_topic error: {type(e).__name__}")
+            return False
+
+    # ------------------------------------------------------------------
+    # Mood v2
+    # ------------------------------------------------------------------
+    async def get_user_mood_state(self, guild_id: int, user_id: int) -> Optional[Dict[str, Any]]:
+        if self.pool is None:
             return None
         try:
             async with self.pool.acquire() as conn:
-                # البحث في username و display_name مع تجاهل حالة الأحرف
                 row = await conn.fetchrow(
-                    """SELECT * FROM user_profiles
-                       WHERE guild_id = $1
-                       AND (LOWER(username) = $2 OR LOWER(display_name) = $2)
-                       LIMIT 1""",
-                    guild_id, name_lower
+                    "SELECT * FROM user_mood_state WHERE guild_id=$1 AND user_id=$2",
+                    guild_id, user_id,
                 )
-                if not row:
-                    return None
-                profile = dict(row)
-                # تحويل JSONB
-                for col in ['interests', 'preferences', 'known_topics', 'notes',
-                            'games', 'movie_preferences', 'recent_topics',
-                            'problem_history', 'moderation_history']:
-                    if col in profile and profile[col] is not None:
-                        profile[col] = self._from_jsonb(profile[col])
-                return (profile['user_id'], profile)
+                return dict(row) if row else None
         except Exception as e:
-            logger.error(f"Error searching user by name '{name}': {e}")
+            logger.error(f"get_user_mood_state error: {type(e).__name__}")
             return None
 
-    # ============================================================
-    # دالة الترحيل من JSON إلى PostgreSQL
-    # ============================================================
+    async def save_user_mood_state(self, guild_id: int, user_id: int,
+                                   interaction_state: str,
+                                   recent_sentiment: float = 0.0,
+                                   affinity: float = 0.0) -> bool:
+        if self.pool is None:
+            return False
+        try:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO user_mood_state
+                        (guild_id, user_id, interaction_state, recent_sentiment, affinity, last_updated)
+                    VALUES ($1,$2,$3,$4,$5,NOW())
+                    ON CONFLICT (guild_id, user_id) DO UPDATE SET
+                        interaction_state = EXCLUDED.interaction_state,
+                        recent_sentiment = EXCLUDED.recent_sentiment,
+                        affinity = EXCLUDED.affinity,
+                        last_updated = NOW()
+                    """,
+                    guild_id, user_id, interaction_state, recent_sentiment, affinity,
+                )
+                return True
+        except Exception as e:
+            logger.error(f"save_user_mood_state error: {type(e).__name__}")
+            return False
 
+    # ------------------------------------------------------------------
+    # Moderation events (mirror of profile history but durable)
+    # ------------------------------------------------------------------
+    async def append_moderation_event(self, guild_id: int, user_id: int, entry: Dict[str, Any]) -> bool:
+        if self.pool is None:
+            return False
+        try:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO moderation_events
+                        (guild_id, user_id, timestamp, reason, duration_minutes,
+                         severity, action, executed, error)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+                    """,
+                    guild_id, user_id,
+                    self._as_dt(entry.get("timestamp")),
+                    entry.get("reason"),
+                    int(entry.get("duration", 0) or 0),
+                    int(entry.get("severity", 0) or 0),
+                    entry.get("action", "timeout"),
+                    bool(entry.get("executed", False)),
+                    entry.get("error"),
+                )
+                return True
+        except Exception as e:
+            logger.error(f"append_moderation_event error: {type(e).__name__}")
+            return False
+
+    async def get_moderation_events(self, guild_id: int, user_id: int, limit: int = 50) -> List[Dict[str, Any]]:
+        if self.pool is None:
+            return []
+        try:
+            async with self.pool.acquire() as conn:
+                rows = await conn.fetch(
+                    """
+                    SELECT * FROM moderation_events
+                    WHERE guild_id=$1 AND user_id=$2
+                    ORDER BY timestamp DESC LIMIT $3
+                    """,
+                    guild_id, user_id, limit,
+                )
+                return [dict(r) for r in rows]
+        except Exception as e:
+            logger.error(f"get_moderation_events error: {type(e).__name__}")
+            return []
+
+    # ------------------------------------------------------------------
+    # JSON migration (best effort)
+    # ------------------------------------------------------------------
     async def migrate_from_json(self, json_data: Dict[str, Dict]) -> int:
-        """ترحيل البيانات من قاموس JSON (الذي يقرأ من الملف) إلى قاعدة البيانات."""
-        if not self.pool:
-            logger.error("Database pool is not initialized.")
+        if self.pool is None:
+            logger.error("Cannot migrate: pool not initialized.")
             return 0
-
         migrated = 0
         for key, profile in json_data.items():
             try:
-                # استخراج guild_id و user_id من المفتاح
-                parts = key.split(':')
+                parts = key.split(":")
                 if len(parts) != 2:
                     continue
-                guild_id = int(parts[0])
-                user_id = int(parts[1])
-
-                # تطبيع الحقول
-                profile['guild_id'] = guild_id
-                profile['user_id'] = user_id
-                profile['first_seen'] = profile.get('first_seen', datetime.now(timezone.utc).isoformat())
-                profile['last_seen'] = profile.get('last_seen', datetime.now(timezone.utc).isoformat())
-
-                # تحويل التواريخ من نص إلى datetime
-                for field in ['first_seen', 'last_seen']:
-                    if isinstance(profile.get(field), str):
-                        try:
-                            profile[field] = datetime.fromisoformat(profile[field])
-                        except:
-                            profile[field] = datetime.now(timezone.utc)
-
-                # التأكد من أن الحقول الإضافية هي قوائم/قاموس
-                for list_field in ['interests', 'known_topics', 'notes', 'games',
-                                   'movie_preferences', 'recent_topics',
-                                   'problem_history', 'moderation_history']:
-                    if list_field not in profile or not isinstance(profile[list_field], list):
-                        profile[list_field] = []
-                if 'preferences' not in profile or not isinstance(profile['preferences'], dict):
-                    profile['preferences'] = {}
-
-                # حفظ الملف الشخصي
-                success = await self.save_user_profile(guild_id, user_id, profile)
-                if success:
+                gid, uid = int(parts[0]), int(parts[1])
+                prof = {
+                    "username": profile.get("username"),
+                    "display_name": profile.get("display_name"),
+                    "first_seen": profile.get("first_seen") or datetime.now(timezone.utc),
+                    "last_seen": profile.get("last_seen") or datetime.now(timezone.utc),
+                    "interaction_count": int(profile.get("interaction_count", 0) or 0),
+                    "communication_style": profile.get("communication_style", "normal"),
+                    "summary": profile.get("summary", "") or "",
+                }
+                ok = await self.save_user_profile(gid, uid, prof)
+                if ok:
                     migrated += 1
-                else:
-                    logger.warning(f"Failed to migrate profile for {key}")
+                # Migrate only useful preferences (skip noisy topics/URLs)
+                for game in (profile.get("games") or [])[:20]:
+                    if isinstance(game, str) and 1 < len(game) < 80:
+                        await self.save_user_preference(gid, uid, f"game:{game.lower()}", game, 0.5)
+                for interest in (profile.get("interests") or [])[:20]:
+                    if isinstance(interest, str) and 2 < len(interest) < 60:
+                        await self.save_user_interest(gid, uid, interest, 0.5)
             except Exception as e:
-                logger.error(f"Error migrating profile {key}: {e}")
-
+                logger.error(f"Error migrating profile {key}: {type(e).__name__}")
         logger.info(f"✅ Migrated {migrated} profiles from JSON to PostgreSQL.")
         return migrated
