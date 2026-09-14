@@ -8,6 +8,8 @@ PostgreSQL (Neon) database layer for Za3bour.
 - New tables for Memory v2 and Mood v2:
     user_memories, user_interests, user_preferences,
     user_recent_topics, user_mood_state
+- Safe additive migrations (IF NOT EXISTS, SET DEFAULT) to reconcile
+  schema drift on existing Neon databases.
 """
 
 import os
@@ -157,6 +159,45 @@ class UserProfileDB:
             await conn.execute(ddl)
         logger.info("✅ Database schema ready.")
 
+        # ------------------------------------------------------------
+        # Safe additive migrations (idempotent).
+        # Reconcile schema drift on existing Neon databases.
+        # All statements are: (a) additive, (b) idempotent,
+        # (c) no data loss.
+        # ------------------------------------------------------------
+        await self._apply_safe_migrations()
+
+    async def _apply_safe_migrations(self):
+        """
+        Apply additive-only migrations for schema drift.
+        Wrapped in try/except per statement so one failure does not
+        block others. Nothing here drops or truncates data.
+        """
+        if self.pool is None:
+            return
+        migrations = [
+            # BUG 2 fix: `preferred_name` may not exist on older tables.
+            "ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS preferred_name TEXT",
+            # BUG 1 fix: ensure DEFAULTs on first_seen / last_seen.
+            "ALTER TABLE user_profiles ALTER COLUMN first_seen SET DEFAULT NOW()",
+            "ALTER TABLE user_profiles ALTER COLUMN last_seen SET DEFAULT NOW()",
+            # Defensive: ensure DEFAULTs on other NOT NULL columns.
+            "ALTER TABLE user_profiles ALTER COLUMN interaction_count SET DEFAULT 0",
+            "ALTER TABLE user_profiles ALTER COLUMN communication_style SET DEFAULT 'normal'",
+            "ALTER TABLE user_profiles ALTER COLUMN summary SET DEFAULT ''",
+        ]
+        async with self.pool.acquire() as conn:
+            for sql in migrations:
+                try:
+                    await conn.execute(sql)
+                except Exception as e:
+                    # Log at warning level (not error) since missing columns or
+                    # unsupported ALTER may be expected on some schemas.
+                    logger.warning(
+                        f"safe migration skipped: {sql[:80]}... "
+                        f"({type(e).__name__})"
+                    )
+
     # ------------------------------------------------------------------
     # Helpers
     # ------------------------------------------------------------------
@@ -230,10 +271,16 @@ class UserProfileDB:
             return False
         try:
             async with self.pool.acquire() as conn:
+                # BUG 1 fix: explicitly pass first_seen / last_seen so the
+                # INSERT does not depend on DEFAULTs being present on the
+                # actual Neon schema. Uses NOW() so PostgreSQL sets the type
+                # (TIMESTAMPTZ) natively.
                 await conn.execute(
                     """
-                    INSERT INTO user_profiles (guild_id, user_id, username, display_name, interaction_count)
-                    VALUES ($1,$2,$3,$4,1)
+                    INSERT INTO user_profiles
+                        (guild_id, user_id, username, display_name,
+                         first_seen, last_seen, interaction_count)
+                    VALUES ($1,$2,$3,$4,NOW(),NOW(),1)
                     ON CONFLICT (guild_id, user_id) DO UPDATE SET
                         username = COALESCE(EXCLUDED.username, user_profiles.username),
                         display_name = COALESCE(EXCLUDED.display_name, user_profiles.display_name),
