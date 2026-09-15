@@ -589,14 +589,9 @@ def load_user_profiles() -> dict:
         return {}
 
 def save_user_profiles(profiles: dict) -> None:
-    # FIX: datetime is not JSON-serializable by default. Convert to ISO-8601 string.
-    def _default(o):
-        if isinstance(o, datetime):
-            return o.isoformat()
-        raise TypeError(f"Object of type {type(o).__name__} is not JSON serializable")
     try:
         with open(USER_PROFILES_FILE, "w", encoding="utf-8") as f:
-            json.dump(profiles, f, indent=4, ensure_ascii=False, default=_default)
+            json.dump(profiles, f, indent=4, ensure_ascii=False)
     except Exception as e:
         logger.error(f"Failed to save user profiles: {e}")
 
@@ -2400,6 +2395,54 @@ class ZaboorBot(commands.Bot):
     def _get_profile_key(self, guild_id: int, user_id: int) -> str:
         return f"{guild_id}:{user_id}"
 
+    @staticmethod
+    def _coerce_to_list(value) -> list:
+        """
+        Convert a value into a list WITHOUT losing data.
+
+        Preserves legacy string values that were meant to be a list, e.g.:
+            "gaming"        -> ["gaming"]
+            "a, b, c"       -> ["a", "b", "c"]
+            '["a","b"]'     -> ["a", "b"]
+            None / "" / " " -> []
+            list            -> unchanged
+            tuple / set     -> list(value)
+            dict            -> [value]
+        This fixes the 'str' object has no attribute 'append' bug without
+        deleting or discarding existing data.
+        """
+        if value is None:
+            return []
+        if isinstance(value, list):
+            return value
+        if isinstance(value, str):
+            s = value.strip()
+            if not s:
+                return []
+            # Try JSON first (e.g. '["a","b"]')
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, list):
+                    return parsed
+                if isinstance(parsed, dict):
+                    return [parsed]
+                if parsed is None:
+                    return []
+                return [parsed]
+            except Exception:
+                pass
+            # Comma-separated fallback
+            if "," in s:
+                parts = [p.strip() for p in s.split(",") if p.strip()]
+                if parts:
+                    return parts
+            return [s]
+        if isinstance(value, (tuple, set)):
+            return list(value)
+        if isinstance(value, dict):
+            return [value]
+        return [value]
+
     def _normalize_user_profile(self, profile: dict) -> dict:
         defaults = {
             "guild_id": None, "user_id": None, "username": None, "display_name": None,
@@ -2409,12 +2452,18 @@ class ZaboorBot(commands.Bot):
             "games": [], "movie_preferences": [], "recent_topics": [],
             "problem_history": [], "moderation_history": [],
         }
+        list_fields = [
+            "interests", "known_topics", "notes", "games",
+            "movie_preferences", "recent_topics", "problem_history",
+            "moderation_history",
+        ]
         for key, default_value in defaults.items():
             if key not in profile:
                 profile[key] = default_value
-            elif key in ["interests", "known_topics", "notes", "games", "movie_preferences", "recent_topics", "problem_history", "moderation_history"]:
-                if not isinstance(profile[key], list):
-                    profile[key] = []
+            elif key in list_fields:
+                # Preserve legacy string data by wrapping it into a list
+                # instead of wiping it out with [].
+                profile[key] = self._coerce_to_list(profile[key])
             elif key == "preferences":
                 if not isinstance(profile[key], dict):
                     profile[key] = {}
@@ -2432,14 +2481,10 @@ class ZaboorBot(commands.Bot):
             try:
                 profile = await self.db.get_user_profile(guild_id, user_id)
                 if profile:
-                    for key in ["first_seen", "last_seen"]:
-                        if key in profile and isinstance(profile[key], str):
-                            try:
-                                dt_str = profile[key].replace('+00:00', '')
-                                profile[key] = datetime.fromisoformat(dt_str)
-                            except (ValueError, TypeError):
-                                profile[key] = datetime.now(timezone.utc)
-                    return profile
+                    # FIX: always normalize DB profiles so list-typed
+                    # fields (games/interests/...) are guaranteed to be
+                    # real lists, never strings, before any .append().
+                    return self._normalize_user_profile(profile)
             except Exception as e:
                 logger.error(f"Error fetching profile from DB: {e}")
 
@@ -2537,6 +2582,7 @@ class ZaboorBot(commands.Bot):
                         "games": [], "movie_preferences": [], "recent_topics": [],
                         "problem_history": [], "moderation_history": []
                     }
+                profile = self._normalize_user_profile(profile)
                 profile["username"] = user.name
                 profile["display_name"] = user.display_name
                 profile["last_seen"] = datetime.now(timezone.utc)
@@ -2580,6 +2626,7 @@ class ZaboorBot(commands.Bot):
                 logger.error(f"Error updating profile with interaction in DB: {e}")
 
         profile = await self._get_user_profile(guild_id, user_id)
+        profile = self._normalize_user_profile(profile)
         profile["username"] = user.name
         profile["display_name"] = user.display_name
         profile["last_seen"] = datetime.now(timezone.utc)
