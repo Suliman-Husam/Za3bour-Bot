@@ -10,6 +10,11 @@ PostgreSQL (Neon) database layer for Za3bour.
     user_recent_topics, user_mood_state
 - Safe additive migrations (IF NOT EXISTS, SET DEFAULT) to reconcile
   schema drift on existing Neon databases.
+- Memory persistence: JSONB columns on user_profiles for games, interests,
+  movie_preferences, known_topics, recent_topics, notes, problem_history,
+  moderation_history. This keeps the profile self-contained and prevents
+  the silent loss of extracted interests (was the root cause of "bot doesn't
+  remember user interests").
 """
 
 import os
@@ -25,6 +30,18 @@ logger = logging.getLogger(__name__)
 
 class UserProfileDB:
     """PostgreSQL manager for user profiles, memory, and mood state."""
+
+    # Fields stored as JSONB in the user_profiles table.
+    _JSONB_FIELDS = (
+        "games",
+        "interests",
+        "movie_preferences",
+        "known_topics",
+        "recent_topics",
+        "notes",
+        "problem_history",
+        "moderation_history",
+    )
 
     def __init__(self):
         self.pool: Optional[asyncpg.Pool] = None
@@ -76,6 +93,14 @@ class UserProfileDB:
             interaction_count INTEGER NOT NULL DEFAULT 0,
             communication_style TEXT NOT NULL DEFAULT 'normal',
             summary TEXT NOT NULL DEFAULT '',
+            games JSONB NOT NULL DEFAULT '[]'::jsonb,
+            interests JSONB NOT NULL DEFAULT '[]'::jsonb,
+            movie_preferences JSONB NOT NULL DEFAULT '[]'::jsonb,
+            known_topics JSONB NOT NULL DEFAULT '[]'::jsonb,
+            recent_topics JSONB NOT NULL DEFAULT '[]'::jsonb,
+            notes JSONB NOT NULL DEFAULT '[]'::jsonb,
+            problem_history JSONB NOT NULL DEFAULT '[]'::jsonb,
+            moderation_history JSONB NOT NULL DEFAULT '[]'::jsonb,
             PRIMARY KEY (guild_id, user_id)
         );
         CREATE INDEX IF NOT EXISTS idx_user_profiles_username
@@ -185,6 +210,16 @@ class UserProfileDB:
             "ALTER TABLE user_profiles ALTER COLUMN interaction_count SET DEFAULT 0",
             "ALTER TABLE user_profiles ALTER COLUMN communication_style SET DEFAULT 'normal'",
             "ALTER TABLE user_profiles ALTER COLUMN summary SET DEFAULT ''",
+            # Memory persistence: JSONB columns for extracted user data.
+            # Additive only — existing rows get empty arrays.
+            "ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS games JSONB NOT NULL DEFAULT '[]'::jsonb",
+            "ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS interests JSONB NOT NULL DEFAULT '[]'::jsonb",
+            "ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS movie_preferences JSONB NOT NULL DEFAULT '[]'::jsonb",
+            "ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS known_topics JSONB NOT NULL DEFAULT '[]'::jsonb",
+            "ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS recent_topics JSONB NOT NULL DEFAULT '[]'::jsonb",
+            "ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS notes JSONB NOT NULL DEFAULT '[]'::jsonb",
+            "ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS problem_history JSONB NOT NULL DEFAULT '[]'::jsonb",
+            "ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS moderation_history JSONB NOT NULL DEFAULT '[]'::jsonb",
         ]
         async with self.pool.acquire() as conn:
             for sql in migrations:
@@ -212,6 +247,39 @@ class UserProfileDB:
                 return datetime.now(timezone.utc)
         return datetime.now(timezone.utc)
 
+    @staticmethod
+    def _parse_json_field(value, default):
+        """
+        Parse a JSONB field returned by asyncpg (which is usually a JSON string)
+        back into a Python object. Returns `default` on any failure so callers
+        never crash on malformed data.
+        """
+        if value is None:
+            return default
+        if isinstance(value, (list, dict)):
+            return value
+        if isinstance(value, str):
+            try:
+                parsed = json.loads(value)
+                return parsed
+            except Exception:
+                return default
+        return default
+
+    @staticmethod
+    def _to_jsonb(value) -> str:
+        """
+        Serialize a Python object (list/dict) into a JSON string suitable
+        for casting to JSONB. Uses `default=str` so nested datetime values
+        (e.g. inside moderation_history entries) don't crash serialization.
+        """
+        if value is None:
+            return json.dumps([])
+        try:
+            return json.dumps(value, ensure_ascii=False, default=str)
+        except Exception:
+            return json.dumps([])
+
     # ------------------------------------------------------------------
     # Profile operations
     # ------------------------------------------------------------------
@@ -224,7 +292,13 @@ class UserProfileDB:
                     "SELECT * FROM user_profiles WHERE guild_id=$1 AND user_id=$2",
                     guild_id, user_id
                 )
-                return dict(row) if row else None
+                if not row:
+                    return None
+                profile = dict(row)
+                # Parse JSONB columns into Python lists/dicts.
+                for f in self._JSONB_FIELDS:
+                    profile[f] = self._parse_json_field(profile.get(f), [])
+                return profile
         except Exception as e:
             logger.error(f"get_user_profile error: {type(e).__name__}")
             return None
@@ -233,14 +307,27 @@ class UserProfileDB:
         if self.pool is None:
             return False
         try:
+            games_json = self._to_jsonb(profile.get("games") or [])
+            interests_json = self._to_jsonb(profile.get("interests") or [])
+            movie_prefs_json = self._to_jsonb(profile.get("movie_preferences") or [])
+            known_topics_json = self._to_jsonb(profile.get("known_topics") or [])
+            recent_topics_json = self._to_jsonb(profile.get("recent_topics") or [])
+            notes_json = self._to_jsonb(profile.get("notes") or [])
+            problem_history_json = self._to_jsonb(profile.get("problem_history") or [])
+            moderation_history_json = self._to_jsonb(profile.get("moderation_history") or [])
+
             async with self.pool.acquire() as conn:
                 await conn.execute(
                     """
                     INSERT INTO user_profiles
                         (guild_id, user_id, username, display_name, preferred_name,
                          first_seen, last_seen, interaction_count,
-                         communication_style, summary)
-                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+                         communication_style, summary,
+                         games, interests, movie_preferences, known_topics,
+                         recent_topics, notes, problem_history, moderation_history)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,
+                            $11::jsonb,$12::jsonb,$13::jsonb,$14::jsonb,
+                            $15::jsonb,$16::jsonb,$17::jsonb,$18::jsonb)
                     ON CONFLICT (guild_id, user_id) DO UPDATE SET
                         username = EXCLUDED.username,
                         display_name = EXCLUDED.display_name,
@@ -248,7 +335,15 @@ class UserProfileDB:
                         last_seen = EXCLUDED.last_seen,
                         interaction_count = EXCLUDED.interaction_count,
                         communication_style = EXCLUDED.communication_style,
-                        summary = EXCLUDED.summary
+                        summary = EXCLUDED.summary,
+                        games = EXCLUDED.games,
+                        interests = EXCLUDED.interests,
+                        movie_preferences = EXCLUDED.movie_preferences,
+                        known_topics = EXCLUDED.known_topics,
+                        recent_topics = EXCLUDED.recent_topics,
+                        notes = EXCLUDED.notes,
+                        problem_history = EXCLUDED.problem_history,
+                        moderation_history = EXCLUDED.moderation_history
                     """,
                     guild_id, user_id,
                     profile.get("username"),
@@ -259,6 +354,8 @@ class UserProfileDB:
                     int(profile.get("interaction_count", 0)),
                     profile.get("communication_style", "normal"),
                     profile.get("summary", ""),
+                    games_json, interests_json, movie_prefs_json, known_topics_json,
+                    recent_topics_json, notes_json, problem_history_json, moderation_history_json,
                 )
                 return True
         except Exception as e:
@@ -329,7 +426,12 @@ class UserProfileDB:
                     """,
                     guild_id, nl,
                 )
-                return (row["user_id"], dict(row)) if row else None
+                if not row:
+                    return None
+                profile = dict(row)
+                for f in self._JSONB_FIELDS:
+                    profile[f] = self._parse_json_field(profile.get(f), [])
+                return (profile["user_id"], profile)
         except Exception as e:
             logger.error(f"search_user_by_name error: {type(e).__name__}")
             return None
@@ -661,6 +763,15 @@ class UserProfileDB:
                     "interaction_count": int(profile.get("interaction_count", 0) or 0),
                     "communication_style": profile.get("communication_style", "normal"),
                     "summary": profile.get("summary", "") or "",
+                    # Preserve extracted memory fields during JSON→DB migration.
+                    "games": profile.get("games") or [],
+                    "interests": profile.get("interests") or [],
+                    "movie_preferences": profile.get("movie_preferences") or [],
+                    "known_topics": profile.get("known_topics") or [],
+                    "recent_topics": profile.get("recent_topics") or [],
+                    "notes": profile.get("notes") or [],
+                    "problem_history": profile.get("problem_history") or [],
+                    "moderation_history": profile.get("moderation_history") or [],
                 }
                 ok = await self.save_user_profile(gid, uid, prof)
                 if ok:
