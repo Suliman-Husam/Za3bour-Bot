@@ -2,26 +2,27 @@
 # -*- coding: utf-8 -*-
 """
 PostgreSQL (Neon) database layer for Za3bour.
+
 - asyncpg connection pool
-- Same public interface as before: get_user_profile, save_user_profile,
+- Public interface preserved: get_user_profile, save_user_profile,
   update_user_profile_basic, delete_user_profile, search_user_by_name, migrate_from_json
-- New tables for Memory v2 and Mood v2:
-    user_memories, user_interests, user_preferences,
-    user_recent_topics, user_mood_state
-- Safe additive migrations (IF NOT EXISTS, SET DEFAULT) to reconcile
-  schema drift on existing Neon databases.
+- Memory v2 & Mood v2 tables: user_memories, user_interests, user_preferences,
+  user_recent_topics, user_mood_state
+- Safe additive migrations (IF NOT EXISTS, SET DEFAULT)
 - Memory persistence: JSONB columns on user_profiles for games, interests,
   movie_preferences, known_topics, recent_topics, notes, problem_history,
-  moderation_history. This keeps the profile self-contained and prevents
-  the silent loss of extracted interests (was the root cause of "bot doesn't
-  remember user interests").
+  moderation_history.
+- NEW (V3):
+    * steam_links table (Discord <-> Steam persistent linking)
+    * daily_mood_state table (per-user per-day mood roll state)
+    * All additions are additive and non-destructive.
 """
 
 import os
 import json
 import logging
 from typing import Dict, List, Optional, Any, Tuple
-from datetime import datetime, timezone
+from datetime import datetime, timezone, date
 
 import asyncpg
 
@@ -29,9 +30,8 @@ logger = logging.getLogger(__name__)
 
 
 class UserProfileDB:
-    """PostgreSQL manager for user profiles, memory, and mood state."""
+    """PostgreSQL manager for user profiles, memory, mood, and steam links."""
 
-    # Fields stored as JSONB in the user_profiles table.
     _JSONB_FIELDS = (
         "games",
         "interests",
@@ -179,39 +179,53 @@ class UserProfileDB:
         );
         CREATE INDEX IF NOT EXISTS idx_moderation_user
             ON moderation_events (guild_id, user_id, timestamp DESC);
+
+        -- NEW: Steam linking (Discord <-> Steam)
+        CREATE TABLE IF NOT EXISTS steam_links (
+            guild_id BIGINT NOT NULL,
+            user_id BIGINT NOT NULL,
+            steam_id TEXT NOT NULL,
+            steam_persona TEXT,
+            linked_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (guild_id, user_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_steam_links_steam
+            ON steam_links (steam_id);
+
+        -- NEW: Daily mood state per user (for daily probability rolls)
+        CREATE TABLE IF NOT EXISTS daily_mood_state (
+            guild_id BIGINT NOT NULL,
+            user_id BIGINT NOT NULL,
+            roll_date DATE NOT NULL,
+            rolled_sick BOOLEAN NOT NULL DEFAULT FALSE,
+            rolled_tired BOOLEAN NOT NULL DEFAULT FALSE,
+            rolled_sad BOOLEAN NOT NULL DEFAULT FALSE,
+            rolled_normal BOOLEAN NOT NULL DEFAULT FALSE,
+            last_updated TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (guild_id, user_id, roll_date)
+        );
         """
         async with self.pool.acquire() as conn:
             await conn.execute(ddl)
         logger.info("✅ Database schema ready.")
 
-        # ------------------------------------------------------------
-        # Safe additive migrations (idempotent).
-        # Reconcile schema drift on existing Neon databases.
-        # All statements are: (a) additive, (b) idempotent,
-        # (c) no data loss.
-        # ------------------------------------------------------------
         await self._apply_safe_migrations()
 
     async def _apply_safe_migrations(self):
         """
-        Apply additive-only migrations for schema drift.
-        Wrapped in try/except per statement so one failure does not
-        block others. Nothing here drops or truncates data.
+        Additive-only migrations for schema drift.
+        Per-statement try/except so one failure does not block others.
+        Nothing here drops or truncates data.
         """
         if self.pool is None:
             return
         migrations = [
-            # BUG 2 fix: `preferred_name` may not exist on older tables.
             "ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS preferred_name TEXT",
-            # BUG 1 fix: ensure DEFAULTs on first_seen / last_seen.
             "ALTER TABLE user_profiles ALTER COLUMN first_seen SET DEFAULT NOW()",
             "ALTER TABLE user_profiles ALTER COLUMN last_seen SET DEFAULT NOW()",
-            # Defensive: ensure DEFAULTs on other NOT NULL columns.
             "ALTER TABLE user_profiles ALTER COLUMN interaction_count SET DEFAULT 0",
             "ALTER TABLE user_profiles ALTER COLUMN communication_style SET DEFAULT 'normal'",
             "ALTER TABLE user_profiles ALTER COLUMN summary SET DEFAULT ''",
-            # Memory persistence: JSONB columns for extracted user data.
-            # Additive only — existing rows get empty arrays.
             "ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS games JSONB NOT NULL DEFAULT '[]'::jsonb",
             "ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS interests JSONB NOT NULL DEFAULT '[]'::jsonb",
             "ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS movie_preferences JSONB NOT NULL DEFAULT '[]'::jsonb",
@@ -226,8 +240,6 @@ class UserProfileDB:
                 try:
                     await conn.execute(sql)
                 except Exception as e:
-                    # Log at warning level (not error) since missing columns or
-                    # unsupported ALTER may be expected on some schemas.
                     logger.warning(
                         f"safe migration skipped: {sql[:80]}... "
                         f"({type(e).__name__})"
@@ -249,30 +261,19 @@ class UserProfileDB:
 
     @staticmethod
     def _parse_json_field(value, default):
-        """
-        Parse a JSONB field returned by asyncpg (which is usually a JSON string)
-        back into a Python object. Returns `default` on any failure so callers
-        never crash on malformed data.
-        """
         if value is None:
             return default
         if isinstance(value, (list, dict)):
             return value
         if isinstance(value, str):
             try:
-                parsed = json.loads(value)
-                return parsed
+                return json.loads(value)
             except Exception:
                 return default
         return default
 
     @staticmethod
     def _to_jsonb(value) -> str:
-        """
-        Serialize a Python object (list/dict) into a JSON string suitable
-        for casting to JSONB. Uses `default=str` so nested datetime values
-        (e.g. inside moderation_history entries) don't crash serialization.
-        """
         if value is None:
             return json.dumps([])
         try:
@@ -295,7 +296,6 @@ class UserProfileDB:
                 if not row:
                     return None
                 profile = dict(row)
-                # Parse JSONB columns into Python lists/dicts.
                 for f in self._JSONB_FIELDS:
                     profile[f] = self._parse_json_field(profile.get(f), [])
                 return profile
@@ -368,10 +368,6 @@ class UserProfileDB:
             return False
         try:
             async with self.pool.acquire() as conn:
-                # BUG 1 fix: explicitly pass first_seen / last_seen so the
-                # INSERT does not depend on DEFAULTs being present on the
-                # actual Neon schema. Uses NOW() so PostgreSQL sets the type
-                # (TIMESTAMPTZ) natively.
                 await conn.execute(
                     """
                     INSERT INTO user_profiles
@@ -399,7 +395,8 @@ class UserProfileDB:
                 async with conn.transaction():
                     for t in ("user_profiles", "user_memories", "user_interests",
                               "user_preferences", "user_recent_topics",
-                              "user_mood_state", "moderation_events"):
+                              "user_mood_state", "moderation_events",
+                              "steam_links", "daily_mood_state"):
                         await conn.execute(
                             f"DELETE FROM {t} WHERE guild_id=$1 AND user_id=$2",
                             guild_id, user_id
@@ -695,7 +692,70 @@ class UserProfileDB:
             return False
 
     # ------------------------------------------------------------------
-    # Moderation events (mirror of profile history but durable)
+    # Daily mood state (NEW)
+    # ------------------------------------------------------------------
+    async def get_or_create_daily_mood_state(self, guild_id: int, user_id: int) -> Optional[Dict[str, Any]]:
+        if self.pool is None:
+            return None
+        today = datetime.now(timezone.utc).date()
+        try:
+            async with self.pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    """
+                    SELECT * FROM daily_mood_state
+                    WHERE guild_id=$1 AND user_id=$2 AND roll_date=$3
+                    """,
+                    guild_id, user_id, today,
+                )
+                if row:
+                    return dict(row)
+                await conn.execute(
+                    """
+                    INSERT INTO daily_mood_state
+                        (guild_id, user_id, roll_date)
+                    VALUES ($1, $2, $3)
+                    ON CONFLICT DO NOTHING
+                    """,
+                    guild_id, user_id, today,
+                )
+                row = await conn.fetchrow(
+                    """
+                    SELECT * FROM daily_mood_state
+                    WHERE guild_id=$1 AND user_id=$2 AND roll_date=$3
+                    """,
+                    guild_id, user_id, today,
+                )
+                return dict(row) if row else None
+        except Exception as e:
+            logger.error(f"get_or_create_daily_mood_state error: {type(e).__name__}")
+            return None
+
+    async def update_daily_mood_flag(self, guild_id: int, user_id: int, flag: str, value: bool = True) -> bool:
+        if self.pool is None:
+            return False
+        allowed = {"rolled_sick", "rolled_tired", "rolled_sad", "rolled_normal"}
+        if flag not in allowed:
+            return False
+        today = datetime.now(timezone.utc).date()
+        try:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    f"""
+                    INSERT INTO daily_mood_state (guild_id, user_id, roll_date, {flag})
+                    VALUES ($1, $2, $3, $4)
+                    ON CONFLICT (guild_id, user_id, roll_date) DO UPDATE SET
+                        {flag} = EXCLUDED.{flag},
+                        last_updated = NOW()
+                    """,
+                    guild_id, user_id, today, bool(value),
+                )
+                return True
+        except Exception as e:
+            logger.error(f"update_daily_mood_flag error: {type(e).__name__}")
+            return False
+
+    # ------------------------------------------------------------------
+    # Moderation events
     # ------------------------------------------------------------------
     async def append_moderation_event(self, guild_id: int, user_id: int, entry: Dict[str, Any]) -> bool:
         if self.pool is None:
@@ -742,6 +802,74 @@ class UserProfileDB:
             return []
 
     # ------------------------------------------------------------------
+    # Steam link operations (NEW)
+    # ------------------------------------------------------------------
+    async def get_steam_link(self, guild_id: int, user_id: int) -> Optional[str]:
+        if self.pool is None:
+            return None
+        try:
+            async with self.pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    "SELECT steam_id FROM steam_links WHERE guild_id=$1 AND user_id=$2",
+                    guild_id, user_id,
+                )
+                return row["steam_id"] if row else None
+        except Exception as e:
+            logger.error(f"get_steam_link error: {type(e).__name__}")
+            return None
+
+    async def get_steam_link_by_steam_id(self, steam_id: str) -> Optional[Tuple[int, int]]:
+        if self.pool is None or not steam_id:
+            return None
+        try:
+            async with self.pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    "SELECT guild_id, user_id FROM steam_links WHERE steam_id=$1 LIMIT 1",
+                    steam_id,
+                )
+                return (row["guild_id"], row["user_id"]) if row else None
+        except Exception as e:
+            logger.error(f"get_steam_link_by_steam_id error: {type(e).__name__}")
+            return None
+
+    async def save_steam_link(self, guild_id: int, user_id: int,
+                              steam_id: str, steam_persona: str = None) -> bool:
+        if self.pool is None or not steam_id:
+            return False
+        try:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO steam_links
+                        (guild_id, user_id, steam_id, steam_persona, linked_at)
+                    VALUES ($1,$2,$3,$4,NOW())
+                    ON CONFLICT (guild_id, user_id) DO UPDATE SET
+                        steam_id = EXCLUDED.steam_id,
+                        steam_persona = EXCLUDED.steam_persona,
+                        linked_at = NOW()
+                    """,
+                    guild_id, user_id, str(steam_id), steam_persona,
+                )
+                return True
+        except Exception as e:
+            logger.error(f"save_steam_link error: {type(e).__name__}")
+            return False
+
+    async def delete_steam_link(self, guild_id: int, user_id: int) -> bool:
+        if self.pool is None:
+            return False
+        try:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    "DELETE FROM steam_links WHERE guild_id=$1 AND user_id=$2",
+                    guild_id, user_id,
+                )
+                return True
+        except Exception as e:
+            logger.error(f"delete_steam_link error: {type(e).__name__}")
+            return False
+
+    # ------------------------------------------------------------------
     # JSON migration (best effort)
     # ------------------------------------------------------------------
     async def migrate_from_json(self, json_data: Dict[str, Dict]) -> int:
@@ -763,7 +891,6 @@ class UserProfileDB:
                     "interaction_count": int(profile.get("interaction_count", 0) or 0),
                     "communication_style": profile.get("communication_style", "normal"),
                     "summary": profile.get("summary", "") or "",
-                    # Preserve extracted memory fields during JSON→DB migration.
                     "games": profile.get("games") or [],
                     "interests": profile.get("interests") or [],
                     "movie_preferences": profile.get("movie_preferences") or [],
@@ -776,7 +903,6 @@ class UserProfileDB:
                 ok = await self.save_user_profile(gid, uid, prof)
                 if ok:
                     migrated += 1
-                # Migrate only useful preferences (skip noisy topics/URLs)
                 for game in (profile.get("games") or [])[:20]:
                     if isinstance(game, str) and 1 < len(game) < 80:
                         await self.save_user_preference(gid, uid, f"game:{game.lower()}", game, 0.5)
