@@ -12,10 +12,17 @@ PostgreSQL (Neon) database layer for Za3bour.
 - Memory persistence: JSONB columns on user_profiles for games, interests,
   movie_preferences, known_topics, recent_topics, notes, problem_history,
   moderation_history.
-- NEW (V3):
-    * steam_links table (Discord <-> Steam persistent linking)
-    * daily_mood_state table (per-user per-day mood roll state)
-    * All additions are additive and non-destructive.
+
+V4 changes (non-destructive):
+  - Removed Steam feature entirely: no CREATE TABLE for steam_links, no
+    get_steam_link / get_steam_link_by_steam_id / save_steam_link /
+    delete_steam_link methods, and steam_links is no longer deleted via
+    delete_user_profile. NOTE: the existing physical steam_links table (if any)
+    is intentionally NOT dropped by this code (to avoid destructive ops on
+    production). It simply stops being referenced.
+  - Added daily_mood_state table (already existed for the legacy idle rolls)
+    and kept all fields intact.
+  - All new additions are additive and safe to run against existing data.
 """
 
 import os
@@ -30,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 
 class UserProfileDB:
-    """PostgreSQL manager for user profiles, memory, mood, and steam links."""
+    """PostgreSQL manager for user profiles, memory, mood, and daily state."""
 
     _JSONB_FIELDS = (
         "games",
@@ -180,19 +187,6 @@ class UserProfileDB:
         CREATE INDEX IF NOT EXISTS idx_moderation_user
             ON moderation_events (guild_id, user_id, timestamp DESC);
 
-        -- NEW: Steam linking (Discord <-> Steam)
-        CREATE TABLE IF NOT EXISTS steam_links (
-            guild_id BIGINT NOT NULL,
-            user_id BIGINT NOT NULL,
-            steam_id TEXT NOT NULL,
-            steam_persona TEXT,
-            linked_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            PRIMARY KEY (guild_id, user_id)
-        );
-        CREATE INDEX IF NOT EXISTS idx_steam_links_steam
-            ON steam_links (steam_id);
-
-        -- NEW: Daily mood state per user (for daily probability rolls)
         CREATE TABLE IF NOT EXISTS daily_mood_state (
             guild_id BIGINT NOT NULL,
             user_id BIGINT NOT NULL,
@@ -216,6 +210,8 @@ class UserProfileDB:
         Additive-only migrations for schema drift.
         Per-statement try/except so one failure does not block others.
         Nothing here drops or truncates data.
+        NOTE: steam_links is intentionally NOT created, migrated, or dropped.
+        If it exists physically in the DB, it is simply left untouched.
         """
         if self.pool is None:
             return
@@ -393,10 +389,13 @@ class UserProfileDB:
         try:
             async with self.pool.acquire() as conn:
                 async with conn.transaction():
+                    # NOTE: steam_links is intentionally NOT deleted here because
+                    # the Steam feature has been removed from the bot. If the table
+                    # exists physically, we leave its contents untouched.
                     for t in ("user_profiles", "user_memories", "user_interests",
                               "user_preferences", "user_recent_topics",
                               "user_mood_state", "moderation_events",
-                              "steam_links", "daily_mood_state"):
+                              "daily_mood_state"):
                         await conn.execute(
                             f"DELETE FROM {t} WHERE guild_id=$1 AND user_id=$2",
                             guild_id, user_id
@@ -692,7 +691,7 @@ class UserProfileDB:
             return False
 
     # ------------------------------------------------------------------
-    # Daily mood state (NEW)
+    # Daily mood state
     # ------------------------------------------------------------------
     async def get_or_create_daily_mood_state(self, guild_id: int, user_id: int) -> Optional[Dict[str, Any]]:
         if self.pool is None:
@@ -800,74 +799,6 @@ class UserProfileDB:
         except Exception as e:
             logger.error(f"get_moderation_events error: {type(e).__name__}")
             return []
-
-    # ------------------------------------------------------------------
-    # Steam link operations (NEW)
-    # ------------------------------------------------------------------
-    async def get_steam_link(self, guild_id: int, user_id: int) -> Optional[str]:
-        if self.pool is None:
-            return None
-        try:
-            async with self.pool.acquire() as conn:
-                row = await conn.fetchrow(
-                    "SELECT steam_id FROM steam_links WHERE guild_id=$1 AND user_id=$2",
-                    guild_id, user_id,
-                )
-                return row["steam_id"] if row else None
-        except Exception as e:
-            logger.error(f"get_steam_link error: {type(e).__name__}")
-            return None
-
-    async def get_steam_link_by_steam_id(self, steam_id: str) -> Optional[Tuple[int, int]]:
-        if self.pool is None or not steam_id:
-            return None
-        try:
-            async with self.pool.acquire() as conn:
-                row = await conn.fetchrow(
-                    "SELECT guild_id, user_id FROM steam_links WHERE steam_id=$1 LIMIT 1",
-                    steam_id,
-                )
-                return (row["guild_id"], row["user_id"]) if row else None
-        except Exception as e:
-            logger.error(f"get_steam_link_by_steam_id error: {type(e).__name__}")
-            return None
-
-    async def save_steam_link(self, guild_id: int, user_id: int,
-                              steam_id: str, steam_persona: str = None) -> bool:
-        if self.pool is None or not steam_id:
-            return False
-        try:
-            async with self.pool.acquire() as conn:
-                await conn.execute(
-                    """
-                    INSERT INTO steam_links
-                        (guild_id, user_id, steam_id, steam_persona, linked_at)
-                    VALUES ($1,$2,$3,$4,NOW())
-                    ON CONFLICT (guild_id, user_id) DO UPDATE SET
-                        steam_id = EXCLUDED.steam_id,
-                        steam_persona = EXCLUDED.steam_persona,
-                        linked_at = NOW()
-                    """,
-                    guild_id, user_id, str(steam_id), steam_persona,
-                )
-                return True
-        except Exception as e:
-            logger.error(f"save_steam_link error: {type(e).__name__}")
-            return False
-
-    async def delete_steam_link(self, guild_id: int, user_id: int) -> bool:
-        if self.pool is None:
-            return False
-        try:
-            async with self.pool.acquire() as conn:
-                await conn.execute(
-                    "DELETE FROM steam_links WHERE guild_id=$1 AND user_id=$2",
-                    guild_id, user_id,
-                )
-                return True
-        except Exception as e:
-            logger.error(f"delete_steam_link error: {type(e).__name__}")
-            return False
 
     # ------------------------------------------------------------------
     # JSON migration (best effort)
