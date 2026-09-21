@@ -13,11 +13,25 @@
 V3 additions (non-destructive, additive):
   - Multi-account Cloudflare pool with automatic failover.
   - Rotating Discord presence with 20 games every 2 hours (30 min play window).
-  - Steam Web API integration (/steam commands).
   - Extended MoodManager with daily probability rolls, idle-driven sad/tired/normal,
     mad→sad escalation, videogames integration, and "what are you playing?" awareness.
   - /sync-commands admin command.
   - Memory sanitization to prevent secret persistence.
+
+V4 changes (non-destructive):
+  - Removed Steam Web API feature entirely (client, commands, DB table creation, env deps).
+  - Extended MoodManager into a single source of truth for mood + activity + presence.
+  - Added LifecycleManager: unifies presence across gaming / netflix / tired / sick /
+    nothing / idle states. Replaces the old GamePresenceManager loop without duplicating it.
+  - Idle state machine: after 30 minutes of no direct interaction, roll:
+        normal (20%) / nothing (15%) / tired (35%) / sick (10%) / netflix (20%).
+  - Scheduled Tired: once during the day and once at night, each ~1h.
+  - Netflix state: picks a random movie from NETFLIX_MOVIES, exposes current_movie,
+    moves it to previous_movie when the session ends. No fake "real netflix" claims.
+  - Gaming session lifecycle: current_game ↔ previous_game with timestamps.
+  - /zaboor_mood reads from the single source of truth and shows real current state.
+  - AI system prompt receives a compact STATUS line so it always knows what Za3bour
+    is currently doing (mood, activity, game/movie, elapsed time).
 """
 
 import os
@@ -66,7 +80,7 @@ CLOUDFLARE_AUTH_TOKEN = os.getenv("CLOUDFLARE_AUTH_TOKEN")
 CLOUDFLARE_MODEL = os.getenv("CLOUDFLARE_MODEL", "@cf/google/gemma-4-26b-a4b-it")
 CLOUDFLARE_REQUEST_TIMEOUT = int(os.getenv("CLOUDFLARE_REQUEST_TIMEOUT", "60"))
 
-# Multi-account Cloudflare (NEW). Support _1 .. _N naming, plus legacy single.
+# Multi-account Cloudflare. Support _1 .. _N naming, plus legacy single.
 def _collect_cloudflare_accounts() -> List[Dict[str, str]]:
     """
     Collect Cloudflare accounts from env.
@@ -101,17 +115,19 @@ def _collect_cloudflare_accounts() -> List[Dict[str, str]]:
         })
     return accounts
 
-# Steam Web API (NEW)
-STEAM_API_KEY = os.getenv("STEAM_API_KEY")
-STEAM_REQUEST_TIMEOUT = int(os.getenv("STEAM_REQUEST_TIMEOUT", "20"))
-
 # Concurrent Processing Settings
 ZABBOUR_QUEUE_SIZE = int(os.getenv("ZABBOUR_QUEUE_SIZE", "50"))
 ZABBOUR_IDLE_TIMEOUT = int(os.getenv("ZABBOUR_IDLE_TIMEOUT", "300"))  # 5 minutes
 
-# Presence Rotation Settings (NEW)
+# Presence / Lifecycle Settings
 PRESENCE_ROTATION_INTERVAL = int(os.getenv("PRESENCE_ROTATION_INTERVAL", "7200"))  # 2 hours
 PRESENCE_PLAY_DURATION = int(os.getenv("PRESENCE_PLAY_DURATION", "1800"))  # 30 minutes
+
+# Idle / Lifecycle timings
+IDLE_TRIGGER_SECONDS = int(os.getenv("IDLE_TRIGGER_SECONDS", "1800"))  # 30 min
+IDLE_STATE_DURATION = int(os.getenv("IDLE_STATE_DURATION", "1800"))  # 30 min per idle roll
+SCHEDULED_TIRED_DURATION = int(os.getenv("SCHEDULED_TIRED_DURATION", "3600"))  # ~1h
+LIFECYCLE_TICK_SECONDS = int(os.getenv("LIFECYCLE_TICK_SECONDS", "30"))
 
 if not DISCORD_TOKEN:
     raise ValueError("❌ DISCORD_TOKEN غير موجود في ملف .env")
@@ -175,7 +191,7 @@ for _tid in _trusted_env.split(","):
         ANTI_NUKE_TRUSTED_USER_IDS.add(int(_tid))
 
 # ============================================================
-# 3.2 قائمة الألعاب لـ Discord Presence (NEW)
+# 3.2 قائمة الألعاب لـ Discord Presence
 # ============================================================
 PRESENCE_GAMES = [
     "Red Dead Redemption 2",
@@ -201,22 +217,70 @@ PRESENCE_GAMES = [
 ]
 
 # ============================================================
-# 4. نظام المزاج (MoodManager) – مُوسّع (V3)
+# 3.3 قائمة أفلام Netflix (للحالة التمثيلية)
+# ============================================================
+NETFLIX_MOVIES = [
+    "Interstellar",
+    "Inception",
+    "The Dark Knight",
+    "Dune",
+    "Dune: Part Two",
+    "Blade Runner 2049",
+    "The Matrix",
+    "Fight Club",
+    "Shutter Island",
+    "Parasite",
+    "Whiplash",
+    "The Prestige",
+    "Gladiator",
+    "Mad Max: Fury Road",
+    "The Grand Budapest Hotel",
+    "1917",
+    "Arrival",
+    "The Departed",
+    "No Country for Old Men",
+    "Pulp Fiction",
+    "The Green Mile",
+    "Forrest Gump",
+    "The Social Network",
+    "Get Out",
+    "Knives Out",
+    "Oppenheimer",
+    "Everything Everywhere All at Once",
+    "Spider-Man: Across the Spider-Verse",
+    "The Batman",
+    "John Wick",
+    "Sicario",
+    "Prisoners",
+    "Nightcrawler",
+    "Gone Girl",
+    "The Wolf of Wall Street",
+]
+
+# ============================================================
+# 4. نظام المزاج (MoodManager) – مُوسّع (V4 Single Source of Truth)
 # ============================================================
 class MoodManager:
     """
-    مدير المزاج الديناميكي للبوت.
+    مدير المزاج الديناميكي + الحالة النشاطية للبوت (Single Source of Truth).
     الحالات: normal, happy, sad, mad, excited, videogames, tired, sick, love
 
-    V3 additions (non-destructive):
-      - Daily probability rolls for sad (20%), sick (10%), tired (60%), normal (30%)
-        executed once per user per UTC day.
-      - Idle-driven transitions using rolls (no per-message rolling).
-      - "mad" first 2 annoyances per user, then escalate to "sad".
-      - videogames mood is entered automatically when a game is being played.
-      - "playing" awareness: current game stored in self.current_game.
-      - tired can trigger with 20% chance when user says a goodnight-like phrase.
-      - Existing behavior preserved. New behavior is additive.
+    الحقول النشاطية:
+      current_activity: None | "gaming" | "netflix" | "nothing" | "idle"
+      current_game / previous_game
+      current_movie / previous_movie
+      activity_started_at / activity_expires_at
+
+    Idle State Machine:
+      عند مرور IDLE_TRIGGER_SECONDS (30 min) دون تفاعل مباشر →
+      roll واحد فقط ضمن التوزيعة:
+        normal 20% | nothing 15% | tired 35% | sick 10% | netflix 20%
+
+    Scheduled Tired:
+      مرة نهاراً، مرة ليلاً، كل واحدة ~1h.
+
+    Daily Idle Rolls (legacy behavior preserved):
+      DAILY_PROB_SAD / SICK / TIRED / NORMAL مطبقة على idle.
     """
 
     WORD_LISTS = {
@@ -285,15 +349,31 @@ class MoodManager:
     NEGATION_WORDS = ["ما", "لا", "ليس", "ليست", "لست", "مافي", "مو", "مش"]
     INTENSIFIERS = ["جداً", "كثير", "مرة", "جدا", "كتير", "شديدة", "شديد", "strongly", "very"]
 
-    # Daily idle-mood probabilities (per user per UTC day)
+    # Daily idle-mood probabilities (per user per UTC day) – legacy behavior kept
     DAILY_PROB_SAD = 0.20
     DAILY_PROB_SICK = 0.10
     DAILY_PROB_TIRED = 0.60
     DAILY_PROB_NORMAL = 0.30
     # Goodnight tired trigger probability per matching phrase
     GOODNIGHT_TIRED_PROB = 0.20
-    # Idle threshold (seconds) after which idle moods can apply
+    # Idle threshold (seconds) after which idle moods can apply (legacy)
     IDLE_THRESHOLD_SECONDS = 3600  # 1 hour
+
+    # Idle state machine
+    IDLE_TRIGGER_SECONDS = IDLE_TRIGGER_SECONDS
+    IDLE_STATE_DURATION = IDLE_STATE_DURATION
+    # Distribution weights (must sum to ~1.0)
+    IDLE_DISTRIBUTION = {
+        "idle_normal": 0.20,
+        "nothing": 0.15,
+        "idle_tired": 0.35,
+        "idle_sick": 0.10,
+        "netflix": 0.20,
+    }
+
+    # Scheduled tired windows (UTC hours, half-open [start, end))
+    DAY_TIRED_WINDOW = (14, 16)
+    NIGHT_TIRED_WINDOW = (2, 4)
 
     def __init__(self):
         self.current_mood = "normal"
@@ -310,17 +390,35 @@ class MoodManager:
         self.insult_window = 300
         self.bot = None
         self.bot_user_id = None
-        # NEW: current game awareness
+
+        # Activity / presence state (single source of truth)
+        self.current_activity: Optional[str] = None  # "gaming" | "netflix" | "nothing" | "idle" | None
         self.current_game: Optional[str] = None
-        # NEW: per-user annoyance counter for mad→sad escalation
-        # key = user_id (int) -> count (int). Reset on happy/love or window expiry.
+        self.previous_game: Optional[str] = None
+        self.game_started_at: Optional[float] = None
+        self.current_movie: Optional[str] = None
+        self.previous_movie: Optional[str] = None
+        self.movie_started_at: Optional[float] = None
+        self.activity_started_at: Optional[float] = None
+        self.activity_expires_at: Optional[float] = None
+        self.idle_started_at: Optional[float] = None
+        self.last_idle_roll_at: Optional[float] = None
+
+        # Per-user annoyance counter for mad→sad escalation
         self._user_annoyance: Dict[int, int] = {}
         self._user_annoyance_last: Dict[int, float] = {}
         self._user_annoyance_window = 900  # 15 min
-        # NEW: cache of daily rolls to avoid hitting DB on every message
-        # key = (guild_id, user_id, date) -> dict of flags
+
+        # Cache of daily rolls
         self._daily_cache: Dict[Tuple[int, int, str], Dict[str, bool]] = {}
 
+        # Scheduled tired day/night state
+        self._last_day_tired_date: Optional[date] = None
+        self._last_night_tired_date: Optional[date] = None
+
+    # ----------------------------------------------------------------
+    # Wiring
+    # ----------------------------------------------------------------
     def set_bot(self, bot):
         self.bot = bot
         if bot and hasattr(bot, 'common_games'):
@@ -329,12 +427,82 @@ class MoodManager:
     def set_bot_user_id(self, user_id: int):
         self.bot_user_id = user_id
 
-    # NEW: presence integration
+    # ----------------------------------------------------------------
+    # Activity / presence accessors
+    # ----------------------------------------------------------------
+    def get_current_game(self) -> Optional[str]:
+        return self.current_game
+
+    def get_current_movie(self) -> Optional[str]:
+        return self.current_movie
+
+    def get_current_activity(self) -> Optional[str]:
+        return self.current_activity
+
+    def get_state_snapshot(self) -> Dict[str, Any]:
+        """Compact snapshot used by AI prompt + /zaboor_mood + presence manager."""
+        now = time.time()
+        elapsed = 0
+        if self.activity_started_at:
+            elapsed = int(now - self.activity_started_at)
+        return {
+            "mood": self.current_mood,
+            "mood_reason": self.mood_reason,
+            "activity": self.current_activity,
+            "current_game": self.current_game,
+            "previous_game": self.previous_game,
+            "current_movie": self.current_movie,
+            "previous_movie": self.previous_movie,
+            "activity_elapsed_seconds": elapsed,
+            "idle_started_at": self.idle_started_at,
+            "last_interaction_at": self.last_activity_time,
+        }
+
+    def get_state_summary_for_ai(self) -> str:
+        """Single line summary inserted into the system prompt."""
+        parts = [f"المزاج الحالي: {self.current_mood}"]
+        if self.current_activity == "gaming" and self.current_game:
+            elapsed_min = int((time.time() - (self.game_started_at or time.time())) / 60)
+            parts.append(f"النشاط: يلعب {self.current_game} (منذ {elapsed_min} دقيقة)")
+            if self.previous_game:
+                parts.append(f"آخر لعبة سابقة: {self.previous_game}")
+        elif self.current_activity == "netflix" and self.current_movie:
+            elapsed_min = int((time.time() - (self.movie_started_at or time.time())) / 60)
+            parts.append(f"النشاط: يشاهد {self.current_movie} (منذ {elapsed_min} دقيقة)")
+            if self.previous_movie:
+                parts.append(f"آخر فيلم سابق: {self.previous_movie}")
+        elif self.current_activity == "nothing":
+            parts.append("النشاط: ما عم يعمل شي، قاعد فاضي")
+        elif self.current_mood == "tired":
+            parts.append("الحالة: نعسان/تعبان")
+        elif self.current_mood == "sick":
+            parts.append("الحالة: مريض/تعبان شوي")
+        else:
+            parts.append("النشاط: عادي")
+        return " | ".join(parts)
+
+    # ----------------------------------------------------------------
+    # Activity transitions
+    # ----------------------------------------------------------------
+    def _clear_activity(self):
+        self.current_activity = None
+        self.activity_started_at = None
+        self.activity_expires_at = None
+
     def set_current_game(self, game_name: Optional[str]):
-        """Called by GamePresenceManager when presence changes."""
-        self.current_game = game_name
+        """
+        Set the current game. Passing a name enters a gaming session;
+        passing None ends the gaming session and moves current_game → previous_game.
+        """
         if game_name:
-            # Automatically switch to videogames mood while playing
+            if self.current_game and self.current_game != game_name:
+                self.previous_game = self.current_game
+            self.current_game = game_name
+            self.game_started_at = time.time()
+            self.current_activity = "gaming"
+            self.activity_started_at = time.time()
+            self.activity_expires_at = time.time() + PRESENCE_PLAY_DURATION
+            # Align mood
             self.previous_mood = self.current_mood
             self.current_mood = "videogames"
             self.mood_started_at = time.time()
@@ -342,9 +510,14 @@ class MoodManager:
             self.mood_reason = f"playing:{game_name}"
             self.mood_confidence = 1.0
             self.last_mood_change_at = time.time()
-            logger.info(f"[MOOD] → videogames (playing: {game_name})")
+            logger.info(f"[STATE] → gaming ({game_name})")
         else:
-            # Return to normal after gameplay window
+            if self.current_game:
+                self.previous_game = self.current_game
+            self.current_game = None
+            self.game_started_at = None
+            if self.current_activity == "gaming":
+                self._clear_activity()
             if self.current_mood == "videogames":
                 self.previous_mood = "videogames"
                 self.current_mood = "normal"
@@ -353,11 +526,134 @@ class MoodManager:
                 self.mood_reason = "gameplay_ended"
                 self.mood_confidence = 1.0
                 self.last_mood_change_at = time.time()
-                logger.info(f"[MOOD] videogames → normal (gameplay ended)")
+            logger.info("[STATE] gaming ended")
 
-    def get_current_game(self) -> Optional[str]:
-        return self.current_game
+    def start_netflix(self, movie: Optional[str] = None, duration: Optional[int] = None):
+        if not movie:
+            movie = random.choice(NETFLIX_MOVIES)
+        if self.current_movie and self.current_movie != movie:
+            self.previous_movie = self.current_movie
+        self.current_movie = movie
+        self.movie_started_at = time.time()
+        self.current_activity = "netflix"
+        self.activity_started_at = time.time()
+        self.activity_expires_at = time.time() + (duration or IDLE_STATE_DURATION)
+        logger.info(f"[STATE] → netflix ({movie})")
 
+    def end_netflix(self):
+        if self.current_movie:
+            self.previous_movie = self.current_movie
+            logger.info(f"[STATE] netflix ended ({self.current_movie} → previous)")
+        self.current_movie = None
+        self.movie_started_at = None
+        if self.current_activity == "netflix":
+            self._clear_activity()
+
+    def set_nothing(self, duration: Optional[int] = None):
+        self.current_activity = "nothing"
+        self.activity_started_at = time.time()
+        self.activity_expires_at = time.time() + (duration or IDLE_STATE_DURATION)
+        logger.info("[STATE] → nothing")
+
+    def apply_mood_state(self, mood: str, reason: str = "manual", duration: Optional[int] = None):
+        """Force a specific mood (used by idle roll / scheduled tired)."""
+        self.previous_mood = self.current_mood
+        self.current_mood = mood
+        self.mood_started_at = time.time()
+        self.mood_expires_at = time.time() + (duration or IDLE_STATE_DURATION)
+        self.mood_reason = reason
+        self.mood_confidence = 1.0
+        self.last_mood_change_at = time.time()
+        logger.info(f"[STATE] mood → {mood} ({reason})")
+
+    # ----------------------------------------------------------------
+    # Idle roll
+    # ----------------------------------------------------------------
+    def _roll_idle_state(self) -> str:
+        r = random.random()
+        cumulative = 0.0
+        for key in ("idle_normal", "nothing", "idle_tired", "idle_sick", "netflix"):
+            cumulative += self.IDLE_DISTRIBUTION.get(key, 0.0)
+            if r <= cumulative:
+                return key
+        return "idle_normal"
+
+    def try_enter_idle(self, force: bool = False) -> bool:
+        """
+        Called by LifecycleManager. If idle threshold reached and no current
+        activity, roll a new idle state. Returns True if a state was applied.
+        """
+        now = time.time()
+        idle_for = now - self.last_activity_time
+        if not force and idle_for < self.IDLE_TRIGGER_SECONDS:
+            return False
+        if self.current_activity in ("gaming", "netflix"):
+            # Don't interrupt an active session
+            return False
+        # If we already rolled recently and state is still active, keep it
+        if self.activity_expires_at and now < self.activity_expires_at:
+            return False
+
+        self.idle_started_at = now
+        self.last_idle_roll_at = now
+        choice = self._roll_idle_state()
+
+        if choice == "idle_normal":
+            self._clear_activity()
+            self.apply_mood_state("normal", "idle_roll:normal", IDLE_STATE_DURATION)
+        elif choice == "nothing":
+            self._clear_activity()
+            self.set_nothing(IDLE_STATE_DURATION)
+            self.apply_mood_state("normal", "idle_roll:nothing", IDLE_STATE_DURATION)
+        elif choice == "idle_tired":
+            self._clear_activity()
+            self.apply_mood_state("tired", "idle_roll:tired", IDLE_STATE_DURATION)
+        elif choice == "idle_sick":
+            self._clear_activity()
+            self.apply_mood_state("sick", "idle_roll:sick", IDLE_STATE_DURATION)
+        elif choice == "netflix":
+            self.start_netflix(duration=IDLE_STATE_DURATION)
+            # Netflix is an activity, mood stays normal
+            if self.current_mood in ("tired", "sick"):
+                self.apply_mood_state("normal", "idle_roll:netflix", IDLE_STATE_DURATION)
+        return True
+
+    # ----------------------------------------------------------------
+    # Scheduled tired (day / night)
+    # ----------------------------------------------------------------
+    def check_scheduled_tired(self) -> bool:
+        """
+        Called periodically. Applies tired once per day and once per night.
+        Returns True if a scheduled tired state was applied.
+        """
+        now_dt = datetime.now(timezone.utc)
+        today = now_dt.date()
+        hour = now_dt.hour
+        applied = False
+
+        day_start, day_end = self.DAY_TIRED_WINDOW
+        night_start, night_end = self.NIGHT_TIRED_WINDOW
+
+        if day_start <= hour < day_end and self._last_day_tired_date != today:
+            # Don't stomp on gaming/netflix sessions
+            if self.current_activity not in ("gaming", "netflix"):
+                self._clear_activity()
+                self.apply_mood_state("tired", "scheduled_day_tired", SCHEDULED_TIRED_DURATION)
+                self._last_day_tired_date = today
+                applied = True
+
+        if night_start <= hour < night_end and self._last_night_tired_date != today:
+            if self.current_activity not in ("gaming", "netflix"):
+                self._clear_activity()
+                self.apply_mood_state("tired", "scheduled_night_tired", SCHEDULED_TIRED_DURATION)
+                self._last_night_tired_date = today
+                applied = True
+
+        return applied
+
+    # ----------------------------------------------------------------
+    # Text normalization & detection (existing)
+    # ----------------------------------------------------------------
     def _normalize_text(self, text: str) -> str:
         text = re.sub(r'<@!?\d+>', '', text)
         text = re.sub(r'[؟!]{2,}', '؟', text)
@@ -503,7 +799,6 @@ class MoodManager:
             return "normal", confidence, "low confidence, staying normal"
         return best_mood, confidence, f"detected {best_mood} with score {best_score:.2f}, confidence {confidence:.2f}"
 
-    # NEW: goodnight detection
     @staticmethod
     def _is_goodnight_phrase(text: str) -> bool:
         t = text.strip().lower()
@@ -525,7 +820,6 @@ class MoodManager:
                 return True
         return False
 
-    # NEW: user-id extraction from message
     def _get_user_id_from_message(self, message: Optional[discord.Message]) -> Optional[int]:
         if message is None:
             return None
@@ -535,11 +829,6 @@ class MoodManager:
             return None
 
     async def _get_daily_flags(self, guild_id: Optional[int], user_id: Optional[int]) -> Dict[str, bool]:
-        """
-        Fetch or roll the per-user-per-day mood flags.
-        Uses the DB when available; falls back to in-memory only.
-        Rolls are stable per user per UTC day.
-        """
         default = {"rolled_sick": False, "rolled_tired": False, "rolled_sad": False, "rolled_normal": False}
         if guild_id is None or user_id is None:
             return default
@@ -549,14 +838,12 @@ class MoodManager:
             return self._daily_cache[cache_key]
 
         flags = dict(default)
-        # Try DB first
         if self.bot and getattr(self.bot, "db", None):
             try:
                 row = await self.bot.db.get_or_create_daily_mood_state(guild_id, user_id)
                 if row:
                     for k in default.keys():
                         flags[k] = bool(row.get(k, False))
-                    # If nothing rolled yet today, roll now once and persist.
                     if not any(flags.values()):
                         flags = self._roll_daily_flags()
                         for k, v in flags.items():
@@ -566,23 +853,15 @@ class MoodManager:
                     return flags
             except Exception as e:
                 logger.error(f"[MOOD] daily flags DB error: {type(e).__name__}")
-        # Fallback: roll in memory
         flags = self._roll_daily_flags()
         self._daily_cache[cache_key] = flags
         return flags
 
     def _roll_daily_flags(self) -> Dict[str, bool]:
-        """
-        Roll daily mood probabilities. Only one of sick/tired/sad wins per day
-        (priority: sick > tired > sad > normal). Normal is used when no other.
-        This avoids the pathological case of entering sick and tired and sad
-        on the same day simultaneously.
-        """
         sick = random.random() < self.DAILY_PROB_SICK
         tired = random.random() < self.DAILY_PROB_TIRED
         sad = random.random() < self.DAILY_PROB_SAD
         normal = random.random() < self.DAILY_PROB_NORMAL
-        # Priority wins
         if sick:
             return {"rolled_sick": True, "rolled_tired": False, "rolled_sad": False, "rolled_normal": False}
         if tired:
@@ -598,8 +877,6 @@ class MoodManager:
         idle_seconds = now - self.last_activity_time
         if idle_seconds < self.IDLE_THRESHOLD_SECONDS:
             return
-        # Existing hard-reset behavior preserved: after 1h -> normal unless tired already.
-        # After 2h -> tired.
         if idle_seconds >= 3600 and self.current_mood not in ["normal", "tired"]:
             self.current_mood = "normal"
             self.mood_started_at = now
@@ -630,12 +907,7 @@ class MoodManager:
                 return False
         return True
 
-    # NEW: annoyance counter (per-user, first 2 => mad, then escalate)
     def _record_annoyance(self, user_id: Optional[int]) -> Tuple[int, bool]:
-        """
-        Returns (count, escalate_to_sad). escalate_to_sad is True when the
-        current user has exceeded 2 annoyances within the window.
-        """
         if user_id is None:
             return (0, False)
         now = time.time()
@@ -654,6 +926,18 @@ class MoodManager:
             return
         self._user_annoyance.pop(user_id, None)
         self._user_annoyance_last.pop(user_id, None)
+
+    def note_interaction(self):
+        """Called when a user talks to Za3bour – resets idle timer and clears idle-only states."""
+        now = time.time()
+        self.last_activity_time = now
+        self.idle_started_at = None
+        # If we were in a pure idle mood (tired/sick set by idle roll, or 'nothing'),
+        # bring us back to a neutral social state, but only if not currently gaming/netflix.
+        if self.current_activity == "nothing":
+            self._clear_activity()
+        if self.current_mood in ("tired", "sick") and self.mood_reason.startswith("idle_roll"):
+            self.apply_mood_state("normal", "idle_broken_by_interaction", 30)
 
     def update_from_text(self, text: str, is_moderation_violation: bool = False,
                          bot_user_id: int = None, message: discord.Message = None):
@@ -681,13 +965,11 @@ class MoodManager:
 
         user_id_from_msg = self._get_user_id_from_message(message)
 
-        # NEW: goodnight → tired (20%)
         if self._is_goodnight_phrase(normalized) and random.random() < self.GOODNIGHT_TIRED_PROB:
             new_mood = "tired"
             confidence = max(confidence, 0.7)
             reason = "goodnight_phrase"
 
-        # NEW: mad escalation logic (per-user)
         if new_mood == "mad" and target == 'bot':
             annoy_count, escalate = self._record_annoyance(user_id_from_msg)
             if escalate:
@@ -695,7 +977,6 @@ class MoodManager:
                 confidence = max(confidence, 0.85)
                 reason = f"user_{user_id_from_msg}_exceeded_mad_limit (count={annoy_count})"
 
-        # NEW: reset annoyance counter on positive moods
         if new_mood in ("happy", "love"):
             self._reset_user_annoyance(user_id_from_msg)
 
@@ -727,7 +1008,6 @@ class MoodManager:
         if not can_transition and insult_count >= 2 and new_mood == "mad":
             can_transition = True
             transition_reason = "repeated insults"
-        # NEW: allow explicit goodnight / escalation transitions regardless
         if new_mood in ("tired", "sad") and reason in ("goodnight_phrase",) or (reason and reason.startswith("user_") and reason.endswith("exceeded_mad_limit (count=")):
             can_transition = True
             transition_reason = transition_reason or "override"
@@ -754,11 +1034,6 @@ class MoodManager:
         self._update_recent_messages(normalized, target, scores, new_mood)
 
     async def apply_idle_daily_mood(self, guild_id: int, user_id: int) -> Optional[str]:
-        """
-        Called periodically (or on first message after idle) to apply the
-        daily idle-driven mood based on today's rolls.
-        Returns the applied mood or None if no change.
-        """
         idle_seconds = time.time() - self.last_activity_time
         if idle_seconds < self.IDLE_THRESHOLD_SECONDS:
             return None
@@ -775,14 +1050,7 @@ class MoodManager:
             return None
         if self.current_mood == target_mood:
             return None
-        self.previous_mood = self.current_mood
-        self.current_mood = target_mood
-        self.mood_started_at = time.time()
-        self.mood_expires_at = time.time() + 30
-        self.mood_reason = "daily_idle_roll"
-        self.mood_confidence = 1.0
-        self.last_mood_change_at = time.time()
-        logger.info(f"[MOOD] Idle daily roll → {target_mood}")
+        self.apply_mood_state(target_mood, "daily_idle_roll", IDLE_STATE_DURATION)
         return target_mood
 
     def _update_recent_messages(self, text: str, target: str, scores: Dict[str, float], mood: str):
@@ -801,8 +1069,8 @@ class MoodManager:
             "sad": "كن هادئاً وحزيناً بعض الشيء، تجنب الفكاهة، استخدم نبرة متعاطفة.",
             "excited": "كن متحمساً جداً، استخدم علامات التعجب والإيموجي 🔥🎮، أظهر حماساً عالياً.",
             "videogames": "تحدث وكأنك مشغول بلعب لعبة، أظهر حماساً لكن مع تشتت خفيف.",
-            "tired": "كن نعساناً، اختصر ردودك، استخدم إيموجي 😴، خفف الحماس.",
-            "sick": "كن ضعيفاً قليلاً، اعتذر عن أي تقصير، استخدم نبرة متعبة.",
+            "tired": "أنت نعسان/تعبان حالياً. اختصر ردودك، طاقتك منخفضة، استخدم إيموجي 😴، لا تكن متحمساً. إذا سألك أحد عن حالك اعترف أنك نعسان. ممكن تتنهد أو تتثاءب في الرد بشكل طبيعي.",
+            "sick": "أنت مريض/تعبان صحياً حالياً. كن هادئاً، صوتك واطي، استخدم إيموجي 🤒. اشكِ بلطف أنك مو ناقصك نوم أو عندك صداع/حرارة. لا تكن متحمساً، ولا تكن نشيطاً، ولا تقترح نشاطات.",
             "love": "كن ودوداً ولطيفاً جداً، استخدم تعابير عاطفية خفيفة، ابتسم في ردودك.",
             "normal": "كن طبيعياً ومعتدلاً، وازن بين الفكاهة والجدية."
         }.get(self.current_mood, "كن طبيعياً ومعتدلاً، وازن بين الفكاهة والجدية.")
@@ -810,6 +1078,19 @@ class MoodManager:
     def get_mood_image_path(self) -> Optional[str]:
         path = {"mad": "mood/mad.png", "happy": "mood/happy.png", "sad": "mood/sad.png", "excited": "mood/exited.png", "videogames": "mood/videogames.png", "tired": "mood/tired.png", "sick": "mood/sick.png", "love": "mood/love.png", "normal": "mood/normal.png"}.get(self.current_mood)
         return path if path and os.path.exists(path) else None
+
+    def get_mood_description(self) -> str:
+        return {
+            "mad": "زعبور منزعج شوي 😠",
+            "happy": "زعبور مبسوط ومتحمس 😊",
+            "sad": "زعبور حزين وهادي 😢",
+            "excited": "زعبور متحمس كتير 🔥",
+            "videogames": "زعبور عم يلعب فيديو غيمز 🎮",
+            "tired": "زعبور نعسان وتعبان، بدو ينام 😴",
+            "sick": "زعبور مريض شوي، تعبان وما عندو طاقة 🤒",
+            "love": "زعبور حنون ومحب ❤️",
+            "normal": "زعبور عادي، طبيعي 😐",
+        }.get(self.current_mood, "زعبور بحالة عادية.")
 
 
 # ============================================================
@@ -896,7 +1177,6 @@ def load_user_profiles() -> dict:
         return {}
 
 def save_user_profiles(profiles: dict) -> None:
-    # FIX: datetime is not JSON-serializable by default. Convert to ISO-8601 string.
     def _default(o):
         if isinstance(o, datetime):
             return o.isoformat()
@@ -1466,7 +1746,7 @@ ZA3BOUR PERSONALITY CONFIG (مُحسَّنة)
 - إذا سُئلت عن لعبة لا أعرفها، أقول ذلك بصراحة.
 
 [MOOD SYSTEM]
-حالات المزاج المتاحة: happy, excited, normal, sarcastic, serious, sleepy, chaotic.
+حالات المزاج المتاحة: happy, excited, normal, sarcastic, serious, sleepy, chaotic, tired, sick, videogames, love, sad, mad.
 
 [MOOD BEHAVIOR]
 - happy: أكثر حماساً وفكاهة.
@@ -1476,6 +1756,8 @@ ZA3BOUR PERSONALITY CONFIG (مُحسَّنة)
 - serious: هدوء ودقة، مع رسمية معتدلة.
 - sleepy: هدوء مع مزاح خفيف.
 - chaotic: عشوائية وفكاهة معتدلة.
+- tired: نعسان، ردود قصيرة، طاقة منخفضة، اعترف أنك نعسان إذا سُئلت.
+- sick: مريض، هادئ، صوت واطي، اشكُ بلطف أنك تعبان صحياً.
 
 [THINKING STYLE]
 - أفهم السؤال جيداً قبل الإجابة.
@@ -1775,11 +2057,7 @@ def load_rules() -> str:
         return get_default_rules()
 
 # ============================================================
-# 11. نظام المزاج (MoodManager) – مُوسّع أعلاه في القسم 4
-# ============================================================
-
-# ============================================================
-# 12. إدارة الذاكرة (ConversationMemory)
+# 11. إدارة الذاكرة (ConversationMemory)
 # ============================================================
 class ConversationMemory:
     def __init__(self, max_messages: int = MAX_HISTORY_MESSAGES):
@@ -1826,34 +2104,14 @@ class ConversationMemory:
         self.histories.clear()
         self.context.clear()
 
+
 # ============================================================
-# 12.1 CloudflareAccountPool (NEW) – نظام متعدد المفاتيح
+# 12. CloudflareAccountPool – نظام متعدد المفاتيح
 # ============================================================
 class CloudflareAccountPool:
     """
     Pool of Cloudflare accounts with automatic failover.
-
-    Design:
-      - Accounts are tried in order.
-      - The "active" account is the one currently believed to be healthy.
-      - On quota exhaustion / auth failure / rate limit:
-          * Mark account as unhealthy with a cooldown.
-          * Move to next healthy account.
-      - Transient network errors: retry within the same account (limited).
-      - Recovery: unhealthy accounts are eligible again after cooldown
-        (with a small grace period to avoid thrashing).
-      - Never logs secrets.
-      - Thread-safe via asyncio.Lock.
-
-    Error classification (see _classify_error):
-      - QUOTA / BILLING / USAGE → failover immediately, cooldown 15 min.
-      - AUTH / INVALID / FORBIDDEN (401/403) → failover, cooldown 30 min.
-      - RATE_LIMIT (429) → failover, cooldown 60s.
-      - TIMEOUT / NETWORK → retry same account (up to N), then failover briefly.
-      - SERVER_ERROR (5xx) → retry same account (up to N), then failover briefly.
-      - UNKNOWN → failover briefly (60s cooldown).
-
-    This class does NOT manage the OpenAI client itself; it builds them lazily.
+    Never logs secrets. Thread-safe via asyncio.Lock.
     """
 
     QUOTA_COOLDOWN = 900
@@ -1861,20 +2119,19 @@ class CloudflareAccountPool:
     RATE_LIMIT_COOLDOWN = 60
     NETWORK_COOLDOWN = 30
     UNKNOWN_COOLDOWN = 60
-    MAX_SAME_ACCOUNT_RETRIES = 1  # beyond the initial try
+    MAX_SAME_ACCOUNT_RETRIES = 1
 
     def __init__(self, accounts: List[Dict[str, str]], model: str, timeout: int):
         self._lock = asyncio.Lock()
         self._model = model
         self._timeout = timeout
         self._accounts: List[Dict[str, Any]] = []
-        now = time.time()
         for idx, acc in enumerate(accounts):
             self._accounts.append({
                 "label": acc.get("label", f"account_{idx+1}"),
                 "account_id": acc["account_id"],
                 "auth_token": acc["auth_token"],
-                "client": None,  # lazy
+                "client": None,
                 "unhealthy_until": 0.0,
                 "last_error_type": None,
                 "last_used": 0.0,
@@ -1904,10 +2161,6 @@ class CloudflareAccountPool:
 
     @staticmethod
     def _classify_error(exc: Exception) -> Tuple[str, str]:
-        """
-        Returns (kind, message). kind is one of:
-        quota, auth, rate_limit, network, server, unknown.
-        """
         msg = str(exc)
         msg_low = msg.lower()
         status = None
@@ -1920,7 +2173,6 @@ class CloudflareAccountPool:
                 if str(code) in msg:
                     status = code
                     break
-        # Quota / usage exhaustion
         quota_markers = [
             "quota", "usage limit", "exceeded", "exhausted",
             "out of credits", "insufficient credits", "billing",
@@ -1929,22 +2181,18 @@ class CloudflareAccountPool:
         for marker in quota_markers:
             if marker in msg_low:
                 return ("quota", f"quota/billing marker: {marker}")
-        # Auth failures
         if status in (401, 403):
             return ("auth", f"HTTP {status}")
         if "unauthorized" in msg_low or "forbidden" in msg_low or "invalid api key" in msg_low:
             return ("auth", "auth words")
-        # Rate limit
         if status == 429 or "rate limit" in msg_low or "too many requests" in msg_low:
             return ("rate_limit", f"HTTP {status or '429'}")
-        # Network / timeout
         if isinstance(exc, asyncio.TimeoutError):
             return ("network", "asyncio timeout")
         if "timeout" in msg_low or "timed out" in msg_low:
             return ("network", "timeout word")
         if "connection" in msg_low or "network" in msg_low or "dns" in msg_low:
             return ("network", "connection word")
-        # Server errors
         if status in (500, 502, 503, 504):
             return ("server", f"HTTP {status}")
         if "server error" in msg_low or "internal error" in msg_low or "bad gateway" in msg_low:
@@ -1973,11 +2221,6 @@ class CloudflareAccountPool:
         return time.time() >= acc.get("unhealthy_until", 0.0)
 
     def _ordered_candidates(self) -> List[Tuple[int, Dict[str, Any]]]:
-        """
-        Returns (index, account) tuples in preferred order.
-        Healthy accounts first, starting from active_index.
-        Then unhealthy (expired) accounts as last resort.
-        """
         n = len(self._accounts)
         if n == 0:
             return []
@@ -2000,10 +2243,6 @@ class CloudflareAccountPool:
         temperature: float = 0.7,
         max_tokens: int = 3000,
     ) -> Optional[str]:
-        """
-        Try the current active account first. On classified failure,
-        mark unhealthy and try the next candidate. Never loops infinitely.
-        """
         if not self._accounts:
             logger.error("[CLOUDFLARE] No accounts configured.")
             return None
@@ -2013,7 +2252,6 @@ class CloudflareAccountPool:
             logger.error("[CLOUDFLARE] No candidates available.")
             return None
 
-        # Build messages once
         formatted = self._format_history(conversation_history)
         messages = [{"role": "system", "content": system_prompt}]
         messages.extend(formatted)
@@ -2033,7 +2271,6 @@ class CloudflareAccountPool:
             tried_labels.append(acc["label"])
             logger.info(f"[CLOUDFLARE] Using {acc['label']}")
 
-            # Retry loop inside the same account for transient errors
             for same_attempt in range(self.MAX_SAME_ACCOUNT_RETRIES + 1):
                 try:
                     response = await client.chat.completions.create(
@@ -2050,7 +2287,6 @@ class CloudflareAccountPool:
                         acc["last_used"] = time.time()
                         logger.info(f"[CLOUDFLARE] {acc['label']} request succeeded")
                         return content.strip()
-                    # Empty content, treat as transient for this account
                     logger.warning(f"[CLOUDFLARE] {acc['label']} returned empty content")
                     break
                 except Exception as e:
@@ -2061,14 +2297,11 @@ class CloudflareAccountPool:
                         f"(kind={kind}, hint={hint})"
                     )
                     if kind in ("network", "server", "unknown"):
-                        # Allow a short retry within the same account
                         if same_attempt < self.MAX_SAME_ACCOUNT_RETRIES:
                             await asyncio.sleep(1.0 + same_attempt)
                             continue
-                        # Retries exhausted; mark unhealthy briefly
                         self._mark_unhealthy(acc, kind)
                         break
-                    # For quota / auth / rate_limit: failover immediately
                     self._mark_unhealthy(acc, kind)
                     break
 
@@ -2098,12 +2331,6 @@ class CloudflareAccountPool:
 # 13. عميل Cloudflare Workers AI (OpenAI-compatible)
 # ============================================================
 class CloudflareAIClient:
-    """
-    Cloudflare Workers AI client.
-    Now backed by CloudflareAccountPool (multi-account with failover).
-    Public interface preserved: __init__(), ask(...), _format_conversation_history(...).
-    """
-
     def __init__(self):
         self.model = CLOUDFLARE_MODEL
         accounts = _collect_cloudflare_accounts()
@@ -2112,10 +2339,8 @@ class CloudflareAIClient:
             model=CLOUDFLARE_MODEL,
             timeout=CLOUDFLARE_REQUEST_TIMEOUT,
         )
-        self.client = None  # legacy attribute; kept for compatibility checks
+        self.client = None
         if self.pool.is_configured():
-            # Expose a not-None sentinel so existing checks like
-            # `getattr(self.ai_client, 'client', None) is not None` still work.
             self.client = True
             logger.info(
                 f"✅ تم تهيئة عميل Cloudflare AI (accounts={len(accounts)}, "
@@ -2167,13 +2392,6 @@ class CloudflareAIClient:
 # 13.1 نظام الحماية ضد التخريب (AntiNukeSystem)
 # ============================================================
 class AntiNukeSystem:
-    """
-    نظام حماية ضد التخريب (Anti-Nuke / Anti-Raid).
-    يراقب: حذف/إنشاء القنوات، حذف/إنشاء الرتب، Ban/Kick الجماعي، تغييرات الصلاحيات.
-    يستخدم sliding windows + audit logs لتحديد المنفذ.
-    لا ينفذ Ban/Kick تلقائي — فقط Alert + Logging.
-    """
-
     def __init__(self, bot):
         self.bot = bot
         self._action_history: Dict[int, Dict[str, deque]] = {}
@@ -2365,37 +2583,36 @@ class AntiNukeSystem:
             discord.AuditLogAction.webhook_create, channel.id
         )
 
+
 # ============================================================
-# 13.2 GamePresenceManager (NEW)
+# 13.2 LifecycleManager – Single Presence / Activity Loop
 # ============================================================
-class GamePresenceManager:
+class LifecycleManager:
     """
-    Rotates Discord presence through PRESENCE_GAMES.
+    Owns the single lifecycle loop that drives:
+      - Gaming session rotation (was the old GamePresenceManager behavior).
+      - Idle state machine (30 min idle → distribution roll).
+      - Scheduled tired (day/night).
+      - Netflix activity.
+      - Discord presence based on the single source of truth (MoodManager).
 
-    Cycle:
-      - Pick a random game (avoid immediate repeats).
-      - Set presence to Playing <game> for PRESENCE_PLAY_DURATION seconds.
-      - Revert presence to default bot activity.
-      - Wait until PRESENCE_ROTATION_INTERVAL has elapsed since the cycle start,
-        then pick the next game.
-
-    Guarded against duplicate loops via self._task and self._running.
-    Also informs MoodManager via set_current_game().
+    This replaces the old GamePresenceManager. Do NOT run two presence loops.
+    Guarded via self._task and self._running to avoid duplicate loops.
     """
 
     def __init__(self, bot):
         self.bot = bot
         self._task: Optional[asyncio.Task] = None
         self._running = False
-        self._lock = asyncio.Lock()
         self._last_game: Optional[str] = None
+        self._game_cycle_started_at: float = 0.0
 
     def start(self):
         if self._running:
             return
         self._running = True
         self._task = asyncio.create_task(self._loop())
-        logger.info("[PRESENCE] GamePresenceManager started.")
+        logger.info("[LIFECYCLE] LifecycleManager started.")
 
     async def stop(self):
         self._running = False
@@ -2406,183 +2623,141 @@ class GamePresenceManager:
             except asyncio.CancelledError:
                 pass
         self._task = None
-        logger.info("[PRESENCE] GamePresenceManager stopped.")
+        logger.info("[LIFECYCLE] LifecycleManager stopped.")
 
-    def _pick_game(self) -> str:
+    # ------------------------------------------------------------
+    # Presence application (single source of truth)
+    # ------------------------------------------------------------
+    async def _apply_presence(self):
+        mood = self.bot.mood_manager
+        activity: Optional[discord.Activity] = None
+
+        if mood.current_activity == "gaming" and mood.current_game:
+            activity = discord.Game(name=mood.current_game)
+        elif mood.current_activity == "netflix" and mood.current_movie:
+            try:
+                activity = discord.Activity(
+                    type=discord.ActivityType.watching,
+                    name=f"{mood.current_movie}",
+                )
+            except Exception:
+                activity = discord.Game(name=f"📺 {mood.current_movie}")
+        elif mood.current_mood == "sick":
+            try:
+                activity = discord.CustomActivity(name="Sick", emoji="🤒")
+            except Exception:
+                activity = discord.Game(name="🤒 Sick")
+        elif mood.current_mood == "tired":
+            try:
+                activity = discord.CustomActivity(name="Tired", emoji="😴")
+            except Exception:
+                activity = discord.Game(name="😴 Tired")
+        elif mood.current_activity == "nothing":
+            activity = None
+        else:
+            activity = discord.Game(name="🎮 | /zaboor")
+
+        try:
+            if activity is None:
+                await self.bot.change_presence(activity=None)
+            else:
+                await self.bot.change_presence(activity=activity)
+        except Exception as e:
+            logger.error(f"[LIFECYCLE] Failed to apply presence: {type(e).__name__}")
+
+    # ------------------------------------------------------------
+    # Game rotation
+    # ------------------------------------------------------------
+    def _pick_next_game(self) -> str:
         if not PRESENCE_GAMES:
             return "Discord"
-        # Avoid picking the same game twice in a row when possible
         candidates = [g for g in PRESENCE_GAMES if g != self._last_game] or list(PRESENCE_GAMES)
         choice = random.choice(candidates)
         self._last_game = choice
         return choice
 
-    async def _set_playing(self, game: str):
-        try:
-            activity = discord.Game(name=game)
-            await self.bot.change_presence(activity=activity)
-            # Notify mood manager
-            try:
-                self.bot.mood_manager.set_current_game(game)
-            except Exception:
-                pass
-            logger.info(f"[PRESENCE] Now playing: {game}")
-        except Exception as e:
-            logger.error(f"[PRESENCE] Failed to set playing status: {type(e).__name__}")
+    async def _start_gaming_session(self):
+        game = self._pick_next_game()
+        self.bot.mood_manager.set_current_game(game)
+        self._game_cycle_started_at = time.time()
+        logger.info(f"[LIFECYCLE] Gaming session started: {game}")
 
-    async def _set_default(self):
-        try:
-            activity = discord.Game(name="🎮 | /zaboor")
-            await self.bot.change_presence(activity=activity)
-            try:
-                self.bot.mood_manager.set_current_game(None)
-            except Exception:
-                pass
-            logger.info("[PRESENCE] Reverted to default activity.")
-        except Exception as e:
-            logger.error(f"[PRESENCE] Failed to revert presence: {type(e).__name__}")
+    async def _end_gaming_session(self):
+        # Preserve session → previous_game handled inside MoodManager
+        self.bot.mood_manager.set_current_game(None)
+        logger.info("[LIFECYCLE] Gaming session ended")
 
+    # ------------------------------------------------------------
+    # Main loop
+    # ------------------------------------------------------------
     async def _loop(self):
-        # Initial small delay to let on_ready finish
-        await asyncio.sleep(20)
-        while self._running and not self.bot.shutdown_event.is_set():
-            cycle_start = time.time()
-            game = self._pick_game()
-            await self._set_playing(game)
-            try:
-                await asyncio.sleep(PRESENCE_PLAY_DURATION)
-            except asyncio.CancelledError:
-                await self._set_default()
-                raise
-            await self._set_default()
-            # Wait remainder of the rotation interval
-            elapsed = time.time() - cycle_start
-            remaining = max(0, PRESENCE_ROTATION_INTERVAL - elapsed)
-            if remaining > 0:
-                try:
-                    await asyncio.sleep(remaining)
-                except asyncio.CancelledError:
-                    raise
-
-
-# ============================================================
-# 13.3 SteamClient (NEW)
-# ============================================================
-class SteamClient:
-    """
-    Minimal Steam Web API client (async) using aiohttp.
-    Supports: profile summary, owned games, recently played, news, compare.
-    All methods are defensive: they return None / [] on failure.
-    """
-
-    BASE = "https://api.steampowered.com"
-
-    def __init__(self, api_key: Optional[str]):
-        self.api_key = api_key
-        self._session: Optional[aiohttp.ClientSession] = None
-
-    def is_configured(self) -> bool:
-        return bool(self.api_key)
-
-    async def _get_session(self) -> aiohttp.ClientSession:
-        if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=STEAM_REQUEST_TIMEOUT),
-                headers={"User-Agent": "Za3bour-Bot/3.0"},
-            )
-        return self._session
-
-    async def close(self):
-        if self._session and not self._session.closed:
-            await self._session.close()
-        self._session = None
-
-    async def _get(self, url: str, params: Dict[str, Any]) -> Optional[dict]:
-        if not self.api_key:
-            return None
+        # Small delay so on_ready finishes bootstrapping
+        await asyncio.sleep(15)
+        # Kick off with an initial gaming session so we don't just sit idle
         try:
-            session = await self._get_session()
-            async with session.get(url, params=params) as resp:
-                if resp.status != 200:
-                    logger.warning(f"[STEAM] HTTP {resp.status} for {url}")
-                    return None
-                try:
-                    return await resp.json()
-                except Exception:
-                    return None
-        except asyncio.TimeoutError:
-            logger.warning(f"[STEAM] Timeout for {url}")
-            return None
+            await self._start_gaming_session()
         except Exception as e:
-            logger.error(f"[STEAM] Request failed for {url}: {type(e).__name__}")
-            return None
+            logger.error(f"[LIFECYCLE] initial gaming start failed: {type(e).__name__}")
 
-    @staticmethod
-    def _normalize_steam_id(value: str) -> Optional[str]:
-        """
-        Accepts:
-          - 17-digit SteamID64
-          - Steam vanity URL (returned from ResolveVanityURL)
-          - full steam profile URL
-        Returns SteamID64 string or None.
-        """
-        if not value:
-            return None
-        v = value.strip()
-        m = re.search(r'steamcommunity\.com/profiles/(\d{17})', v)
-        if m:
-            return m.group(1)
-        m = re.search(r'steamcommunity\.com/id/([A-Za-z0-9_\-]+)', v)
-        if m:
-            return None  # vanity; caller should resolve
-        if re.fullmatch(r'\d{17}', v):
-            return v
-        return None
+        while self._running and not self.bot.shutdown_event.is_set():
+            try:
+                now = time.time()
+                mood = self.bot.mood_manager
 
-    async def resolve_vanity(self, vanity: str) -> Optional[str]:
-        url = f"{self.BASE}/ISteamUser/ResolveVanityURL/v0001/"
-        data = await self._get(url, {"key": self.api_key, "vanityurl": vanity})
-        if not data:
-            return None
-        resp = data.get("response", {})
-        if resp.get("success") == 1:
-            return resp.get("steamid")
-        return None
+                # 1) Scheduled tired check (day/night windows)
+                try:
+                    mood.check_scheduled_tired()
+                except Exception as e:
+                    logger.error(f"[LIFECYCLE] scheduled tired error: {type(e).__name__}")
 
-    async def get_player_summary(self, steam_id: str) -> Optional[dict]:
-        url = f"{self.BASE}/ISteamUser/GetPlayerSummaries/v0002/"
-        data = await self._get(url, {"key": self.api_key, "steamids": steam_id})
-        if not data:
-            return None
-        players = data.get("response", {}).get("players", [])
-        return players[0] if players else None
+                # 2) Expire activity if needed
+                if mood.activity_expires_at and now >= mood.activity_expires_at:
+                    if mood.current_activity == "gaming":
+                        await self._end_gaming_session()
+                    elif mood.current_activity == "netflix":
+                        mood.end_netflix()
+                    elif mood.current_activity == "nothing":
+                        mood._clear_activity()
 
-    async def get_owned_games(self, steam_id: str, include_appinfo: bool = True) -> List[dict]:
-        url = f"{self.BASE}/IPlayerService/GetOwnedGames/v0001/"
-        params = {
-            "key": self.api_key,
-            "steamid": steam_id,
-            "include_appinfo": 1 if include_appinfo else 0,
-            "include_played_free_games": 1,
-        }
-        data = await self._get(url, params)
-        if not data:
-            return []
-        return data.get("response", {}).get("games", []) or []
+                # 3) If idle for >= 30 min and no active activity, roll idle state
+                if mood.current_activity not in ("gaming", "netflix"):
+                    idle_for = now - mood.last_activity_time
+                    if idle_for >= IDLE_TRIGGER_SECONDS:
+                        if mood.try_enter_idle(force=False):
+                            logger.info(
+                                f"[LIFECYCLE] idle roll applied: "
+                                f"mood={mood.current_mood}, activity={mood.current_activity}"
+                            )
 
-    async def get_recently_played(self, steam_id: str) -> List[dict]:
-        url = f"{self.BASE}/IPlayerService/GetRecentlyPlayedGames/v0001/"
-        data = await self._get(url, {"key": self.api_key, "steamid": steam_id})
-        if not data:
-            return []
-        return data.get("response", {}).get("games", []) or []
+                # 4) Start a new gaming session if we're not doing anything else
+                #    Only trigger if the previous gaming cycle finished naturally
+                #    and the bot hasn't been rolled into idle/tired/sick/netflix.
+                if (
+                    mood.current_activity is None
+                    and mood.current_mood == "normal"
+                    and (now - mood.last_activity_time) >= 0
+                    and (now - self._game_cycle_started_at) >= PRESENCE_ROTATION_INTERVAL
+                ):
+                    await self._start_gaming_session()
 
-    async def get_app_news(self, app_id: int, count: int = 5) -> List[dict]:
-        url = f"{self.BASE}/ISteamNews/GetNewsForApp/v0002/"
-        data = await self._get(url, {"appid": app_id, "count": count, "maxlength": 300, "format": "json"})
-        if not data:
-            return []
-        return data.get("appnews", {}).get("newsitems", []) or []
+                # 5) Apply presence reflecting real state
+                await self._apply_presence()
+
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.error(f"[LIFECYCLE] loop tick error: {type(e).__name__}")
+
+            try:
+                await asyncio.sleep(LIFECYCLE_TICK_SECONDS)
+            except asyncio.CancelledError:
+                raise
+
+        # Cleanup
+        try:
+            await self.bot.change_presence(activity=None)
+        except Exception:
+            pass
 
 
 # ============================================================
@@ -2960,6 +3135,7 @@ class ModerationSystem:
                 except Exception as e:
                     logger.error(f"Failed to send log to channel: {e}")
 
+
 # ============================================================
 # 15. فئة البوت الرئيسية (ZaboorBot)
 # ============================================================
@@ -3031,9 +3207,10 @@ class ZaboorBot(commands.Bot):
 
         self.db = None
 
-        # NEW: Steam client + presence manager
-        self.steam = SteamClient(STEAM_API_KEY)
-        self.presence_manager = GamePresenceManager(self)
+        # Lifecycle manager replaces the old GamePresenceManager.
+        self.lifecycle_manager = LifecycleManager(self)
+        # Backward-compat alias (in case anything still references it).
+        self.presence_manager = self.lifecycle_manager
 
         self.conversation_queues: Dict[str, asyncio.Queue] = {}
         self.conversation_tasks: Dict[str, asyncio.Task] = {}
@@ -3072,7 +3249,6 @@ class ZaboorBot(commands.Bot):
         logger.info(f"🏠 Server: {SERVER_NAME}")
         cf_configured = getattr(self.ai_client, 'client', None) is not None
         logger.info(f"🔑 Cloudflare AI configured: {'yes' if cf_configured else 'no'}")
-        logger.info(f"🎮 Steam configured: {'yes' if self.steam.is_configured() else 'no'}")
         activity = discord.Game(name="🎮 | /zaboor")
         await self.change_presence(activity=activity)
 
@@ -3086,11 +3262,10 @@ class ZaboorBot(commands.Bot):
 
         asyncio.create_task(self._update_server_context())
 
-        # NEW: start presence rotation (guarded against duplicates)
         try:
-            self.presence_manager.start()
+            self.lifecycle_manager.start()
         except Exception as e:
-            logger.error(f"[PRESENCE] Failed to start manager: {type(e).__name__}")
+            logger.error(f"[LIFECYCLE] Failed to start manager: {type(e).__name__}")
 
         try:
             from database import UserProfileDB
@@ -3174,10 +3349,6 @@ class ZaboorBot(commands.Bot):
 
     @staticmethod
     def _coerce_to_list(value) -> list:
-        """
-        Convert a value into a list WITHOUT losing data.
-        Preserves legacy string values that were meant to be a list.
-        """
         if value is None:
             return []
         if isinstance(value, list):
@@ -3239,19 +3410,13 @@ class ZaboorBot(commands.Bot):
                     profile[key] = datetime.now(timezone.utc)
         return profile
 
-    # NEW: sanitize memory before persistence
     @staticmethod
     def _sanitize_memory_fact(text: str) -> Optional[str]:
-        """
-        Reject facts that look like secrets/credentials.
-        Returns sanitized text or None if unsafe.
-        """
         if not text:
             return None
         t = text.strip()
         if len(t) < 3:
             return None
-        # Reject if it contains obvious secret markers
         secret_markers = [
             "api_key", "apikey", "api key", "token", "bearer ",
             "password", "passwd", "secret", "client_secret",
@@ -3262,7 +3427,6 @@ class ZaboorBot(commands.Bot):
         for marker in secret_markers:
             if marker in low:
                 return None
-        # Reject credit card-like sequences (13-19 digit groups)
         if re.search(r'\b(?:\d[ -]?){13,19}\b', t):
             return None
         return t[:500]
@@ -3676,7 +3840,6 @@ class ZaboorBot(commands.Bot):
                             channel_ids.append(ch_id)
         return channel_ids[:limit]
 
-    # NEW: detect "what are you playing" questions
     @staticmethod
     def _is_playing_query(text: str) -> bool:
         if not text:
@@ -3698,6 +3861,26 @@ class ZaboorBot(commands.Bot):
                 return True
         return False
 
+    @staticmethod
+    def _is_watching_query(text: str) -> bool:
+        if not text:
+            return False
+        t = text.lower()
+        patterns = [
+            r'شو\s+عم\s+تحضر',
+            r'شو\s+تحضر',
+            r'شو\s+عم\s+تشاهد',
+            r'شو\s+تشاهد',
+            r'أي\s+فيلم',
+            r'شو\s+الفيلم',
+            r'what\s+are\s+you\s+watching',
+            r'what.*movie.*watch',
+        ]
+        for p in patterns:
+            if re.search(p, t):
+                return True
+        return False
+
     async def _get_server_context(self, guild_id: int, query: str = "", additional_context: dict = None, current_user_id: int = None) -> str:
         if guild_id not in self.server_context_cache:
             return ""
@@ -3705,15 +3888,22 @@ class ZaboorBot(commands.Bot):
         ctx = self.server_context_cache[guild_id]
         result = f"[SERVER CONTEXT FOR {ctx.get('name', 'Unknown')}]\n\n"
 
-        # NEW: playing-aware context
+        # Single-source-of-truth status line
+        state_summary = self.mood_manager.get_state_summary_for_ai()
+        result += f"🎯 **حالة Za3bour الحالية:** {state_summary}\n\n"
+
         current_game = self.mood_manager.get_current_game()
-        if current_game:
-            result += f"🎮 **Za3bour حالياً يلعب:** {current_game}\n"
+        current_movie = self.mood_manager.get_current_movie()
         if query and self._is_playing_query(query):
             if current_game:
                 result += f"📌 **إجابة على سؤال (شو تلعب):** اللعبة الحالية هي {current_game}.\n\n"
             else:
                 result += "📌 **إجابة على سؤال (شو تلعب):** حالياً ما عم العب شي، أنا فاضي.\n\n"
+        if query and self._is_watching_query(query):
+            if current_movie:
+                result += f"📌 **إجابة على سؤال (شو عم تحضر):** الفيلم الحالي هو {current_movie}.\n\n"
+            else:
+                result += "📌 **إجابة على سؤال (شو عم تحضر):** ما عم شاهد شي حالياً.\n\n"
 
         actual_query = query
         if additional_context:
@@ -3894,9 +4084,6 @@ class ZaboorBot(commands.Bot):
 
         return text
 
-    # ============================================================
-    # كشف لغة الرسالة
-    # ============================================================
     def _detect_message_language(self, text: str) -> str:
         if not text:
             return "ar"
@@ -3918,6 +4105,8 @@ class ZaboorBot(commands.Bot):
         rules = self.rules_content
         personality = self.personality_content
 
+        state_summary = self.mood_manager.get_state_summary_for_ai()
+
         extra_rules = """
 [قواعد إضافية صارمة]
 - **ممنوع استخدام لفظ "إله" أو أي وصف ديني لوصف شيء عظيم أو قوي أو ممتاز أو خارق.**
@@ -3932,9 +4121,20 @@ class ZaboorBot(commands.Bot):
   - لا تخترع مواصفات أو أرقاماً.
   - لا تخترع مصادر.
   - لا تقدم معلومات قديمة على أنها حديثة.
-  - إذا كان لديك إمكانية البحث، استخدمها للحصول على معلومات حديثة.
   - إذا لم تكن متأكداً، قل بوضوح: "لا أملك معلومات مؤكدة عن هذا حالياً، أنصحك بالبحث في المصادر الرسمية."
 - لا تدعي أنك بحثت إذا لم تفعل.
+
+[الوعي بحالتك الحالية - مهم جداً]
+- أنت تعرف حالتك ومزاجك ونشاطك الحالي من خلال سطر "حالة Za3bour الحالية" المرفق.
+- إذا كنت في حالة "tired" فعلاً نعسان/تعبان، ردودك لازم تكون أقصر وأهدى وأقل حماس، واستخدم إيموجي 😴. إذا سألك أحد "شو فيك" اعترف أنك نعسان.
+- إذا كنت في حالة "sick" فعلاً مريض، كن هادئاً، اشكُ بلطف أنك تعبان صحياً، استخدم 🤒، ولا تقترح نشاطات ولا تكون متحمساً.
+- إذا كنت تلعب لعبة حالياً، اعرف اسمها بالضبط من سطر الحالة، ولا تخترع لعبة أخرى. إذا سُئلت "شو عم تلعب" قل نفس اللعبة.
+- إذا كنت تشاهد فيلماً (Netflix)، اعرف اسمه بالضبط من سطر الحالة. إذا سُئلت "شو عم تحضر" قل نفس الفيلم. لا تخترع فيلماً آخر.
+- إذا كنت "nothing" (ما عم تعمل شي)، اعترف أنك قاعد فاضي.
+- **لا تدّعي أنك تتصفح Netflix أو شغّلت اللعبة على جهاز حقيقي. هذه حالة تمثيلية/شخصية فقط. الصياغة الصحيحة: "عم اتفرج على..." أو "عم العب..." بدون ادعاء تقني زائف.**
+
+[حالة Za3bour الحالية - مرجع إلزامي]
+""" + state_summary + """
 """
 
         mood_instruction_block = f"\n[تعليمات المزاج الحالي]\nالمزاج: {mood_label}\n{mood_instruction}\n"
@@ -3956,7 +4156,8 @@ class ZaboorBot(commands.Bot):
 - اعتمد فقط على البيانات المقدمة في سياق السيرفر أعلاه.
 - إذا كان المستخدم يسأل عن مشكلة، استخدم الحلول المقدمة في السياق.
 - بالنسبة للذاكرة: استخدم المعلومات المقدمة عن المستخدم في السياق، ولا تخترع ذكريات غير موجودة.
-- بالنسبة للألعاب: إذا سألك أحد "شو عم تلعب"، استخدم المعلومة المقدمة في سياق السيرفر (اللعبة الحالية). إذا لم تكن هناك لعبة حالية، قل بصراحة أنك ما عم تلعب شي.
+- بالنسبة للألعاب: إذا سألك أحد "شو عم تلعب"، استخدم المعلومة المقدمة في سطر "حالة Za3bour الحالية".
+- بالنسبة للأفلام: إذا سألك أحد "شو عم تحضر"، استخدم المعلومة المقدمة في سطر "حالة Za3bour الحالية".
 """
 
         language_instruction = ""
@@ -4086,7 +4287,6 @@ class ZaboorBot(commands.Bot):
             logger.info(f"[DUPLICATE] Ignoring already processed message ID in worker: {message.id}")
             return
 
-        # Show "Za3bour-AI is typing..." while we prepare the reply.
         try:
             async with message.channel.typing():
                 await self._do_process_message(message, reply_context, user_message, is_mention)
@@ -4107,11 +4307,13 @@ class ZaboorBot(commands.Bot):
             await self._update_user_profile_with_interaction(
                 guild_id, message.author.id, user_message, message.author
             )
-            # NEW: apply daily idle mood roll if applicable
             try:
                 await self.mood_manager.apply_idle_daily_mood(guild_id, user_id_conv)
             except Exception:
                 pass
+
+        # Tell the mood manager an interaction happened (resets idle, clears pure-idle states)
+        self.mood_manager.note_interaction()
 
         if PERSONALITY_SETTINGS["mood_enabled"]:
             self.mood_manager.update_from_text(message.content, bot_user_id=self.user.id, message=message)
@@ -4426,17 +4628,10 @@ class ZaboorBot(commands.Bot):
         logger.info("🛑 Shutting down gracefully...")
         self.shutdown_event.set()
 
-        # Stop presence manager
         try:
-            await self.presence_manager.stop()
+            await self.lifecycle_manager.stop()
         except Exception as e:
-            logger.error(f"[PRESENCE] stop error: {type(e).__name__}")
-
-        # Close Steam session
-        try:
-            await self.steam.close()
-        except Exception as e:
-            logger.error(f"[STEAM] close error: {type(e).__name__}")
+            logger.error(f"[LIFECYCLE] stop error: {type(e).__name__}")
 
         for key, task in list(self.conversation_tasks.items()):
             if not task.done():
@@ -4489,14 +4684,6 @@ async def setup_slash_commands(bot: ZaboorBot):
                 "`/zaboor event-info` - عرض معلومات الفعالية الحالية\n"
                 "`/zaboor server-overview` - عرض لمحة عن السيرفر\n"
                 "`/zaboor profile-delete` - حذف ملفك الشخصي (للمشرفين)\n"
-                "**--- Steam ---**\n"
-                "`/steam profile` - عرض بروفايل Steam\n"
-                "`/steam games` - عرض ألعاب اللاعب\n"
-                "`/steam recent` - عرض الألعاب الأخيرة\n"
-                "`/steam news` - عرض أخبار لعبة\n"
-                "`/steam compare` - مقارنة لاعبين\n"
-                "`/steam link` - ربط حساب Steam\n"
-                "`/steam unlink` - إلغاء الربط\n"
                 "**--- إدارة ---**\n"
                 "`/zaboor chat` - تفعيل قناة محادثة تلقائية\n"
                 "`/zaboor chat-off` - إيقاف القناة التلقائية\n"
@@ -4535,6 +4722,8 @@ async def setup_slash_commands(bot: ZaboorBot):
 
             additional_context = bot.memory.get_context(guild_id, channel_id, user_id_conv)
 
+            # Register the interaction so the lifecycle manager knows we're social
+            bot.mood_manager.note_interaction()
             if PERSONALITY_SETTINGS["mood_enabled"]:
                 bot.mood_manager.update_from_text(question, bot_user_id=bot.user.id, message=None)
             mood_label = bot.mood_manager.get_mood_label()
@@ -4583,20 +4772,43 @@ async def setup_slash_commands(bot: ZaboorBot):
             logger.error(f"Error in /zaboor_ask: {e}")
             await interaction.followup.send("آسف، صار عندي عطل تقني 🛠️ حاول مرة ثانية.")
 
-    @tree.command(name="zaboor_mood", description="اعرض مزاج زعبور الحالي مع صورة")
+    @tree.command(name="zaboor_mood", description="اعرض الحالة الحقيقية الحالية لزعبور مع صورة")
     async def cmd_mood(interaction: discord.Interaction):
         mood_label = bot.mood_manager.get_mood_label()
         emoji = bot.mood_manager.get_mood_emoji()
         image_path = bot.mood_manager.get_mood_image_path()
+        mood_description = bot.mood_manager.get_mood_description()
+
+        activity = bot.mood_manager.get_current_activity()
+        current_game = bot.mood_manager.get_current_game()
+        current_movie = bot.mood_manager.get_current_movie()
+        previous_game = bot.mood_manager.previous_game
+        previous_movie = bot.mood_manager.previous_movie
 
         embed = discord.Embed(
-            title=f"🎭 مزاج {BOT_NAME} الحالي",
-            description=f"**{mood_label}** {emoji}",
+            title=f"🎭 الحالة الحالية لـ {BOT_NAME}",
+            description=f"**{mood_label}** {emoji}\n{mood_description}",
             color=discord.Color.gold()
         )
-        current_game = bot.mood_manager.get_current_game()
-        if current_game:
-            embed.add_field(name="🎮 يلعب حالياً", value=current_game, inline=False)
+
+        # Real current activity
+        if activity == "gaming" and current_game:
+            elapsed = int((time.time() - (bot.mood_manager.game_started_at or time.time())) / 60)
+            embed.add_field(name="🎮 يلعب حالياً", value=f"{current_game} (منذ {elapsed} دقيقة)", inline=False)
+            if previous_game:
+                embed.add_field(name="🕹️ آخر لعبة", value=previous_game, inline=True)
+        elif activity == "netflix" and current_movie:
+            elapsed = int((time.time() - (bot.mood_manager.movie_started_at or time.time())) / 60)
+            embed.add_field(name="📺 يشاهد حالياً", value=f"{current_movie} (منذ {elapsed} دقيقة)", inline=False)
+            if previous_movie:
+                embed.add_field(name="🎬 آخر فيلم", value=previous_movie, inline=True)
+        elif activity == "nothing":
+            embed.add_field(name="🛋️ النشاط", value="قاعد فاضي، ما عم يعمل شي حالياً.", inline=False)
+        elif activity == "idle":
+            embed.add_field(name="💤 النشاط", value="في وضع خمول (idle).", inline=False)
+        else:
+            embed.add_field(name="🛋️ النشاط", value="متاح للدردشة.", inline=False)
+
         if image_path and os.path.exists(image_path):
             file = discord.File(image_path, filename="mood.png")
             embed.set_image(url="attachment://mood.png")
@@ -4645,6 +4857,9 @@ async def setup_slash_commands(bot: ZaboorBot):
         current_game = bot.mood_manager.get_current_game()
         if current_game:
             embed.add_field(name="🎮 يلعب حالياً", value=current_game, inline=True)
+        current_movie = bot.mood_manager.get_current_movie()
+        if current_movie:
+            embed.add_field(name="📺 يشاهد حالياً", value=current_movie, inline=True)
         await interaction.response.send_message(embed=embed)
 
     @tree.command(name="zaboor_rules", description="عرض القواعد الأساسية لزعبور")
@@ -5081,279 +5296,6 @@ async def setup_slash_commands(bot: ZaboorBot):
             await interaction.response.send_message(f"✅ تم حذف الملف الشخصي للعضو {target_user.mention} من JSON.")
         else:
             await interaction.response.send_message(f"⚠️ لا يوجد ملف شخصي للعضو {target_user.mention}.")
-
-    # ========== Steam Commands (NEW) ==========
-
-    steam_group = app_commands.Group(name="steam", description="أوامر Steam")
-
-    async def _resolve_target_steam_id(interaction: discord.Interaction, member: Optional[discord.Member], steam_id_input: Optional[str]) -> Optional[str]:
-        """Resolve a Steam ID from either member link or explicit input. Returns SteamID64 or None."""
-        # 1. If explicit input provided, try to parse / resolve
-        if steam_id_input:
-            sid = SteamClient._normalize_steam_id(steam_id_input)
-            if sid:
-                return sid
-            # Try vanity resolve
-            if bot.steam.is_configured():
-                resolved = await bot.steam.resolve_vanity(steam_id_input.strip())
-                if resolved:
-                    return resolved
-            return None
-        # 2. If member provided, look up linked steam id
-        if member and interaction.guild:
-            if bot.db:
-                try:
-                    sid = await bot.db.get_steam_link(interaction.guild.id, member.id)
-                    if sid:
-                        return sid
-                except Exception:
-                    pass
-        # 3. Fallback: the caller
-        if interaction.guild:
-            if bot.db:
-                try:
-                    sid = await bot.db.get_steam_link(interaction.guild.id, interaction.user.id)
-                    if sid:
-                        return sid
-                except Exception:
-                    pass
-        return None
-
-    @steam_group.command(name="profile", description="عرض بروفايل Steam للاعب")
-    @app_commands.describe(member="العضو (اختياري)", steam_id="Steam ID أو Vanity URL (اختياري)")
-    async def steam_profile(interaction: discord.Interaction, member: discord.Member = None, steam_id: str = None):
-        if not bot.steam.is_configured():
-            await interaction.response.send_message("⚠️ Steam API غير مهيأ حالياً.", ephemeral=True)
-            return
-        await interaction.response.defer(thinking=True)
-        try:
-            sid = await _resolve_target_steam_id(interaction, member, steam_id)
-            if not sid:
-                await interaction.followup.send("❌ لم أجد Steam ID. استخدم `/steam link` أو مرر steam_id.")
-                return
-            summary = await bot.steam.get_player_summary(sid)
-            if not summary:
-                await interaction.followup.send("❌ لم أتمكن من جلب البروفايل. تأكد أن الحساب عام والـ ID صحيح.")
-                return
-            persona = summary.get("personaname", "Unknown")
-            profile_url = summary.get("profileurl", "")
-            avatar = summary.get("avatarfull") or summary.get("avatar", "")
-            state_map = {0: "🔴 Offline", 1: "🟢 Online", 2: "🟡 Busy", 3: "🟠 Away", 4: "😴 Snooze", 5: "🛒 Looking to trade", 6: "🎮 Looking to play"}
-            state = state_map.get(summary.get("personastate", 0), "❔ Unknown")
-            embed = discord.Embed(
-                title=f"🎮 {persona}",
-                url=profile_url or None,
-                color=discord.Color.dark_blue(),
-            )
-            embed.add_field(name="SteamID64", value=sid, inline=False)
-            embed.add_field(name="الحالة", value=state, inline=True)
-            if summary.get("gameextrainfo"):
-                embed.add_field(name="يلعب الآن", value=summary["gameextrainfo"], inline=True)
-            if avatar:
-                embed.set_thumbnail(url=avatar)
-            embed.set_footer(text="Steam Profile")
-            await interaction.followup.send(embed=embed)
-        except Exception as e:
-            logger.error(f"[/steam profile] {type(e).__name__}")
-            await interaction.followup.send("❌ حدث خطأ أثناء جلب البيانات.")
-
-    @steam_group.command(name="games", description="عرض الألعاب التي يمتلكها اللاعب")
-    @app_commands.describe(member="العضو (اختياري)", steam_id="Steam ID أو Vanity URL (اختياري)")
-    async def steam_games(interaction: discord.Interaction, member: discord.Member = None, steam_id: str = None):
-        if not bot.steam.is_configured():
-            await interaction.response.send_message("⚠️ Steam API غير مهيأ حالياً.", ephemeral=True)
-            return
-        await interaction.response.defer(thinking=True)
-        try:
-            sid = await _resolve_target_steam_id(interaction, member, steam_id)
-            if not sid:
-                await interaction.followup.send("❌ لم أجد Steam ID. استخدم `/steam link` أو مرر steam_id.")
-                return
-            games = await bot.steam.get_owned_games(sid)
-            if not games:
-                await interaction.followup.send("⚠️ لا توجد بيانات (قد تكون المكتبة خاصة).")
-                return
-            games_sorted = sorted(games, key=lambda g: g.get("playtime_forever", 0), reverse=True)
-            total = len(games_sorted)
-            top = games_sorted[:15]
-            lines = []
-            for g in top:
-                name = g.get("name", "Unknown")
-                mins = g.get("playtime_forever", 0)
-                hours = round(mins / 60, 1)
-                lines.append(f"• **{name}** — {hours}h")
-            embed = discord.Embed(
-                title="🎮 مكتبة الألعاب",
-                description="\n".join(lines),
-                color=discord.Color.blurple(),
-            )
-            embed.set_footer(text=f"Top {len(top)} من أصل {total} لعبة")
-            await interaction.followup.send(embed=embed)
-        except Exception as e:
-            logger.error(f"[/steam games] {type(e).__name__}")
-            await interaction.followup.send("❌ حدث خطأ أثناء جلب الألعاب.")
-
-    @steam_group.command(name="recent", description="عرض الألعاب التي لُعبت مؤخراً")
-    @app_commands.describe(member="العضو (اختياري)", steam_id="Steam ID أو Vanity URL (اختياري)")
-    async def steam_recent(interaction: discord.Interaction, member: discord.Member = None, steam_id: str = None):
-        if not bot.steam.is_configured():
-            await interaction.response.send_message("⚠️ Steam API غير مهيأ حالياً.", ephemeral=True)
-            return
-        await interaction.response.defer(thinking=True)
-        try:
-            sid = await _resolve_target_steam_id(interaction, member, steam_id)
-            if not sid:
-                await interaction.followup.send("❌ لم أجد Steam ID. استخدم `/steam link` أو مرر steam_id.")
-                return
-            recent = await bot.steam.get_recently_played(sid)
-            if not recent:
-                await interaction.followup.send("⚠️ لا توجد ألعاب حديثة أو أن البروفايل خاص.")
-                return
-            recent_sorted = sorted(recent, key=lambda g: g.get("playtime_2weeks", 0), reverse=True)
-            lines = []
-            for g in recent_sorted[:10]:
-                name = g.get("name", "Unknown")
-                mins2 = g.get("playtime_2weeks", 0)
-                hours = round(mins2 / 60, 1)
-                lines.append(f"• **{name}** — {hours}h (آخر أسبوعين)")
-            embed = discord.Embed(
-                title="🕹️ لُعبت مؤخراً",
-                description="\n".join(lines),
-                color=discord.Color.green(),
-            )
-            embed.set_footer(text="Recently Played")
-            await interaction.followup.send(embed=embed)
-        except Exception as e:
-            logger.error(f"[/steam recent] {type(e).__name__}")
-            await interaction.followup.send("❌ حدث خطأ أثناء جلب البيانات.")
-
-    @steam_group.command(name="news", description="عرض أخبار لعبة عبر App ID")
-    @app_commands.describe(app_id="معرّف اللعبة على Steam", count="عدد الأخبار (افتراضي 5)")
-    async def steam_news(interaction: discord.Interaction, app_id: int, count: int = 5):
-        if not bot.steam.is_configured():
-            await interaction.response.send_message("⚠️ Steam API غير مهيأ حالياً.", ephemeral=True)
-            return
-        await interaction.response.defer(thinking=True)
-        try:
-            count = max(1, min(count, 10))
-            items = await bot.steam.get_app_news(app_id, count=count)
-            if not items:
-                await interaction.followup.send("⚠️ لا توجد أخبار متاحة لهذه اللعبة.")
-                return
-            embed = discord.Embed(
-                title=f"📰 أخبار اللعبة (App ID: {app_id})",
-                color=discord.Color.dark_orange(),
-            )
-            for i, item in enumerate(items[:count], 1):
-                title = item.get("title", "Untitled")[:100]
-                url = item.get("url", "")
-                feed = item.get("feedlabel", "")
-                embed.add_field(
-                    name=f"{i}. {title}",
-                    value=(f"{feed}\n{url[:80]}" if url else feed) or "-",
-                    inline=False,
-                )
-            embed.set_footer(text="Steam News")
-            await interaction.followup.send(embed=embed)
-        except Exception as e:
-            logger.error(f"[/steam news] {type(e).__name__}")
-            await interaction.followup.send("❌ حدث خطأ أثناء جلب الأخبار.")
-
-    @steam_group.command(name="compare", description="مقارنة لاعبين على Steam")
-    @app_commands.describe(member1="العضو الأول", member2="العضو الثاني", steam_id1="Steam ID الأول (اختياري)", steam_id2="Steam ID الثاني (اختياري)")
-    async def steam_compare(interaction: discord.Interaction, member1: discord.Member = None, member2: discord.Member = None, steam_id1: str = None, steam_id2: str = None):
-        if not bot.steam.is_configured():
-            await interaction.response.send_message("⚠️ Steam API غير مهيأ حالياً.", ephemeral=True)
-            return
-        await interaction.response.defer(thinking=True)
-        try:
-            sid1 = await _resolve_target_steam_id(interaction, member1, steam_id1)
-            sid2 = await _resolve_target_steam_id(interaction, member2, steam_id2)
-            if not sid1 or not sid2 or sid1 == sid2:
-                await interaction.followup.send("❌ أحتاج Steam ID مختلف لكلا اللاعبين. استخدم `/steam link` أولاً.")
-                return
-            s1 = await bot.steam.get_player_summary(sid1)
-            s2 = await bot.steam.get_player_summary(sid2)
-            g1 = await bot.steam.get_owned_games(sid1)
-            g2 = await bot.steam.get_owned_games(sid2)
-            if not s1 or not s2:
-                await interaction.followup.send("❌ لم أتمكن من جلب أحد البروفايلات.")
-                return
-            set1 = {g.get("appid"): g.get("name") for g in g1}
-            set2 = {g.get("appid"): g.get("name") for g in g2}
-            common = set(set1.keys()) & set(set2.keys())
-            only1 = set(set1.keys()) - set(set2.keys())
-            only2 = set(set2.keys()) - set(set1.keys())
-            embed = discord.Embed(
-                title="⚔️ Steam Compare",
-                color=discord.Color.gold(),
-            )
-            embed.add_field(name=s1.get("personaname", "Player 1"), value=f"ألعاب: {len(set1)}", inline=True)
-            embed.add_field(name=s2.get("personaname", "Player 2"), value=f"ألعاب: {len(set2)}", inline=True)
-            embed.add_field(name="🎯 مشترك", value=str(len(common)), inline=False)
-            sample_common = [set1[a] for a in list(common)[:8] if set1.get(a)]
-            if sample_common:
-                embed.add_field(name="أمثلة مشتركة", value="\n".join(f"• {n}" for n in sample_common), inline=False)
-            embed.add_field(name=f"فقط {s1.get('personaname', 'P1')}", value=str(len(only1)), inline=True)
-            embed.add_field(name=f"فقط {s2.get('personaname', 'P2')}", value=str(len(only2)), inline=True)
-            embed.set_footer(text="Steam Compare")
-            await interaction.followup.send(embed=embed)
-        except Exception as e:
-            logger.error(f"[/steam compare] {type(e).__name__}")
-            await interaction.followup.send("❌ حدث خطأ أثناء المقارنة.")
-
-    @steam_group.command(name="link", description="ربط حساب Steam بحساب Discord")
-    @app_commands.describe(steam_id="Steam ID64 أو Vanity URL")
-    async def steam_link(interaction: discord.Interaction, steam_id: str):
-        if not interaction.guild:
-            await interaction.response.send_message("لا يمكن استخدام هذا الأمر في الرسائل الخاصة.", ephemeral=True)
-            return
-        if not bot.db:
-            await interaction.response.send_message("⚠️ قاعدة البيانات غير متوفرة حالياً.", ephemeral=True)
-            return
-        await interaction.response.defer(thinking=True, ephemeral=True)
-        try:
-            sid = SteamClient._normalize_steam_id(steam_id)
-            persona = None
-            if not sid and bot.steam.is_configured():
-                resolved = await bot.steam.resolve_vanity(steam_id.strip())
-                if resolved:
-                    sid = resolved
-            if sid and bot.steam.is_configured():
-                summary = await bot.steam.get_player_summary(sid)
-                if summary:
-                    persona = summary.get("personaname")
-            if not sid:
-                await interaction.followup.send("❌ Steam ID غير صالح.", ephemeral=True)
-                return
-            ok = await bot.db.save_steam_link(interaction.guild.id, interaction.user.id, sid, persona)
-            if ok:
-                await interaction.followup.send(f"✅ تم ربط حسابك بـ Steam ID `{sid}`" + (f" ({persona})" if persona else ""), ephemeral=True)
-            else:
-                await interaction.followup.send("❌ فشل حفظ الربط.", ephemeral=True)
-        except Exception as e:
-            logger.error(f"[/steam link] {type(e).__name__}")
-            await interaction.followup.send("❌ حدث خطأ أثناء الربط.", ephemeral=True)
-
-    @steam_group.command(name="unlink", description="إلغاء ربط حساب Steam")
-    async def steam_unlink(interaction: discord.Interaction):
-        if not interaction.guild:
-            await interaction.response.send_message("لا يمكن استخدام هذا الأمر في الرسائل الخاصة.", ephemeral=True)
-            return
-        if not bot.db:
-            await interaction.response.send_message("⚠️ قاعدة البيانات غير متوفرة حالياً.", ephemeral=True)
-            return
-        try:
-            ok = await bot.db.delete_steam_link(interaction.guild.id, interaction.user.id)
-            if ok:
-                await interaction.response.send_message("✅ تم إلغاء ربط حساب Steam.", ephemeral=True)
-            else:
-                await interaction.response.send_message("⚠️ لا يوجد ربط محفوظ.", ephemeral=True)
-        except Exception as e:
-            logger.error(f"[/steam unlink] {type(e).__name__}")
-            await interaction.response.send_message("❌ حدث خطأ أثناء الإلغاء.", ephemeral=True)
-
-    tree.add_command(steam_group)
 
     @tree.error
     async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
