@@ -1905,11 +1905,14 @@ dislikes, job, study, hobby, pet, relationship, goal, fear, language, timezone.
                 parts=[genai_types.Part(text=user_message)]
             ))
 
+            # === V5.1: تعطيل التفكير لتسريع الردود ===
             config_kwargs = {
                 "system_instruction": system_prompt,
                 "temperature": temperature,
                 "max_output_tokens": max_tokens,
+                "thinking_config": genai_types.ThinkingConfig(thinking_budget=0),
             }
+
             # Grounding: enable only when requested or globally enabled
             should_ground = use_grounding if use_grounding is not None else self.enable_grounding
             if should_ground:
