@@ -1910,7 +1910,6 @@ dislikes, job, study, hobby, pet, relationship, goal, fear, language, timezone.
                 "system_instruction": system_prompt,
                 "temperature": temperature,
                 "max_output_tokens": max_tokens,
-                "thinking_config": genai_types.ThinkingConfig(thinking_budget=0),
             }
 
             # Grounding: enable only when requested or globally enabled
