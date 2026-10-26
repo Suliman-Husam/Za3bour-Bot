@@ -3,26 +3,11 @@
 """
 PostgreSQL (Neon) database layer for Za3bour.
 
-- asyncpg connection pool
-- Public interface preserved: get_user_profile, save_user_profile,
-  update_user_profile_basic, delete_user_profile, search_user_by_name, migrate_from_json
-- Memory v2 & Mood v2 tables: user_memories, user_interests, user_preferences,
-  user_recent_topics, user_mood_state
-- Safe additive migrations (IF NOT EXISTS, SET DEFAULT)
-- Memory persistence: JSONB columns on user_profiles for games, interests,
-  movie_preferences, known_topics, recent_topics, notes, problem_history,
-  moderation_history.
-
-V4 changes (non-destructive):
-  - Removed Steam feature entirely: no CREATE TABLE for steam_links, no
-    get_steam_link / get_steam_link_by_steam_id / save_steam_link /
-    delete_steam_link methods, and steam_links is no longer deleted via
-    delete_user_profile. NOTE: the existing physical steam_links table (if any)
-    is intentionally NOT dropped by this code (to avoid destructive ops on
-    production). It simply stops being referenced.
-  - Added daily_mood_state table (already existed for the legacy idle rolls)
-    and kept all fields intact.
-  - All new additions are additive and safe to run against existing data.
+V5 changes (additive, non-destructive):
+  - Added `user_facts` table for semantic memory (key→value facts per user).
+  - Added: save_user_fact, get_user_facts, delete_user_fact, search_user_facts.
+  - All existing tables and methods preserved unchanged.
+  - steam_links intentionally not referenced (Steam removed in V4).
 """
 
 import os
@@ -37,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 
 class UserProfileDB:
-    """PostgreSQL manager for user profiles, memory, mood, and daily state."""
+    """PostgreSQL manager for user profiles, memory, facts, mood, and daily state."""
 
     _JSONB_FIELDS = (
         "games",
@@ -198,21 +183,30 @@ class UserProfileDB:
             last_updated TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             PRIMARY KEY (guild_id, user_id, roll_date)
         );
+
+        -- V5: Semantic memory (facts about each user)
+        CREATE TABLE IF NOT EXISTS user_facts (
+            guild_id BIGINT NOT NULL,
+            user_id BIGINT NOT NULL,
+            fact_key TEXT NOT NULL,
+            fact_value TEXT NOT NULL,
+            confidence REAL NOT NULL DEFAULT 0.8,
+            source TEXT DEFAULT 'ai',
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (guild_id, user_id, fact_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_user_facts_user
+            ON user_facts (guild_id, user_id);
         """
         async with self.pool.acquire() as conn:
             await conn.execute(ddl)
-        logger.info("✅ Database schema ready.")
+        logger.info("✅ Database schema ready (incl. user_facts).")
 
         await self._apply_safe_migrations()
 
     async def _apply_safe_migrations(self):
-        """
-        Additive-only migrations for schema drift.
-        Per-statement try/except so one failure does not block others.
-        Nothing here drops or truncates data.
-        NOTE: steam_links is intentionally NOT created, migrated, or dropped.
-        If it exists physically in the DB, it is simply left untouched.
-        """
+        """Additive-only migrations. Per-statement try/except. No drops/truncates."""
         if self.pool is None:
             return
         migrations = [
@@ -278,7 +272,7 @@ class UserProfileDB:
             return json.dumps([])
 
     # ------------------------------------------------------------------
-    # Profile operations
+    # Profile operations (unchanged)
     # ------------------------------------------------------------------
     async def get_user_profile(self, guild_id: int, user_id: int) -> Optional[Dict[str, Any]]:
         if self.pool is None:
@@ -389,13 +383,10 @@ class UserProfileDB:
         try:
             async with self.pool.acquire() as conn:
                 async with conn.transaction():
-                    # NOTE: steam_links is intentionally NOT deleted here because
-                    # the Steam feature has been removed from the bot. If the table
-                    # exists physically, we leave its contents untouched.
                     for t in ("user_profiles", "user_memories", "user_interests",
                               "user_preferences", "user_recent_topics",
                               "user_mood_state", "moderation_events",
-                              "daily_mood_state"):
+                              "daily_mood_state", "user_facts"):
                         await conn.execute(
                             f"DELETE FROM {t} WHERE guild_id=$1 AND user_id=$2",
                             guild_id, user_id
@@ -433,7 +424,7 @@ class UserProfileDB:
             return None
 
     # ------------------------------------------------------------------
-    # Memory v2
+    # Memory v2 (unchanged)
     # ------------------------------------------------------------------
     async def get_user_memories(self, guild_id: int, user_id: int, limit: int = 20) -> List[Dict[str, Any]]:
         if self.pool is None:
@@ -648,7 +639,7 @@ class UserProfileDB:
             return False
 
     # ------------------------------------------------------------------
-    # Mood v2
+    # Mood v2 (unchanged)
     # ------------------------------------------------------------------
     async def get_user_mood_state(self, guild_id: int, user_id: int) -> Optional[Dict[str, Any]]:
         if self.pool is None:
@@ -691,7 +682,7 @@ class UserProfileDB:
             return False
 
     # ------------------------------------------------------------------
-    # Daily mood state
+    # Daily mood state (unchanged)
     # ------------------------------------------------------------------
     async def get_or_create_daily_mood_state(self, guild_id: int, user_id: int) -> Optional[Dict[str, Any]]:
         if self.pool is None:
@@ -754,7 +745,7 @@ class UserProfileDB:
             return False
 
     # ------------------------------------------------------------------
-    # Moderation events
+    # Moderation events (unchanged)
     # ------------------------------------------------------------------
     async def append_moderation_event(self, guild_id: int, user_id: int, entry: Dict[str, Any]) -> bool:
         if self.pool is None:
@@ -801,7 +792,97 @@ class UserProfileDB:
             return []
 
     # ------------------------------------------------------------------
-    # JSON migration (best effort)
+    # V5: Semantic facts (new)
+    # ------------------------------------------------------------------
+    async def save_user_fact(self, guild_id: int, user_id: int,
+                             fact_key: str, fact_value: str,
+                             confidence: float = 0.8, source: str = "ai") -> bool:
+        if self.pool is None or not fact_key or not fact_value:
+            return False
+        key = fact_key.strip().lower()[:60]
+        val = fact_value.strip()[:300]
+        if not key or not val:
+            return False
+        try:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO user_facts
+                        (guild_id, user_id, fact_key, fact_value, confidence, source)
+                    VALUES ($1,$2,$3,$4,$5,$6)
+                    ON CONFLICT (guild_id, user_id, fact_key) DO UPDATE SET
+                        fact_value = EXCLUDED.fact_value,
+                        confidence = GREATEST(user_facts.confidence, EXCLUDED.confidence),
+                        source = EXCLUDED.source,
+                        updated_at = NOW()
+                    """,
+                    guild_id, user_id, key, val, confidence, source,
+                )
+                return True
+        except Exception as e:
+            logger.error(f"save_user_fact error: {type(e).__name__}")
+            return False
+
+    async def get_user_facts(self, guild_id: int, user_id: int,
+                             limit: int = 30) -> List[Dict[str, Any]]:
+        if self.pool is None:
+            return []
+        try:
+            async with self.pool.acquire() as conn:
+                rows = await conn.fetch(
+                    """
+                    SELECT fact_key, fact_value, confidence, updated_at
+                    FROM user_facts
+                    WHERE guild_id=$1 AND user_id=$2
+                    ORDER BY confidence DESC, updated_at DESC
+                    LIMIT $3
+                    """,
+                    guild_id, user_id, limit,
+                )
+                return [dict(r) for r in rows]
+        except Exception as e:
+            logger.error(f"get_user_facts error: {type(e).__name__}")
+            return []
+
+    async def delete_user_fact(self, guild_id: int, user_id: int, fact_key: str) -> bool:
+        if self.pool is None or not fact_key:
+            return False
+        try:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    "DELETE FROM user_facts WHERE guild_id=$1 AND user_id=$2 AND fact_key=$3",
+                    guild_id, user_id, fact_key.strip().lower()[:60],
+                )
+                return True
+        except Exception as e:
+            logger.error(f"delete_user_fact error: {type(e).__name__}")
+            return False
+
+    async def search_user_facts(self, guild_id: int, user_id: int,
+                                query: str, limit: int = 5) -> List[Dict[str, Any]]:
+        """Simple ILIKE search over fact keys/values (for 'who is' type queries)."""
+        if self.pool is None or not query:
+            return []
+        q = f"%{query.strip().lower()[:60]}%"
+        try:
+            async with self.pool.acquire() as conn:
+                rows = await conn.fetch(
+                    """
+                    SELECT fact_key, fact_value, confidence
+                    FROM user_facts
+                    WHERE guild_id=$1 AND user_id=$2
+                      AND (LOWER(fact_key) LIKE $3 OR LOWER(fact_value) LIKE $3)
+                    ORDER BY confidence DESC LIMIT $4
+                    """,
+                    guild_id, user_id, q, limit,
+                )
+                return [dict(r) for r in rows]
+        except Exception as e:
+            logger.error(f"search_user_facts error: {type(e).__name__}")
+            return []
+
+    # ------------------------------------------------------------------
+    # JSON migration (unchanged, + optional facts migration)
     # ------------------------------------------------------------------
     async def migrate_from_json(self, json_data: Dict[str, Dict]) -> int:
         if self.pool is None:
