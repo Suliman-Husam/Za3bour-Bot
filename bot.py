@@ -1594,8 +1594,22 @@ class GeminiClient:
             logger.error(f"[GEMINI] ask failed: {type(e).__name__}: {e}"); return None
 
     async def get_embedding(self, text: str) -> Optional[List[float]]:
-        if not self._ready: return None
+        if not self._ready:
+            return None
         try:
+            result = await self._client.aio.models.embed_content(
+                model=EMBEDDING_MODEL,
+                contents=text,
+                config=genai_types.EmbedContentConfig(
+                    output_dimensionality=768
+                )
+            )
+            if result.embeddings and len(result.embeddings) > 0:
+                return result.embeddings[0].values
+            return None
+        except Exception as e:
+            logger.error(f"[GEMINI] embedding failed: {type(e).__name__}: {e}")
+            return None
             result = await self._client.aio.models.embed_content(model=EMBEDDING_MODEL, contents=text)
             if result.embeddings and len(result.embeddings) > 0: return result.embeddings[0].values
             return None
