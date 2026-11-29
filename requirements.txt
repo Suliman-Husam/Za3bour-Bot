@@ -5,3 +5,4 @@ asyncpg
 google-genai>=1.0.0
 pgvector
 Pillow
+aiohttp>=3.9.0

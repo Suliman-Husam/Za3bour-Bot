@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Za3bour V7 regression tests.
+
+Run from the project folder:
+    python -m unittest discover -s tests -v
+
+The tests use an in-memory fake database with the same method signatures as
+UserProfileDB, so no live Discord server or PostgreSQL instance is required.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+import unittest
+from pathlib import Path
+
+PROJECT_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_DIR))
+
+os.environ.setdefault("DISCORD_TOKEN", "dummy.token.for.tests")
+os.environ.setdefault("GEMINI_API_KEY", "dummy-key-for-tests")
+
+import activity_core as ac  # noqa: E402
+import memory_core as mc  # noqa: E402
+import web_core as wc  # noqa: E402
+import bot as bot_module  # noqa: E402
+
+
+GUILD_ID = 1239983478406123542
+LARA_ID = 1467491976457883792
+SULIM_ID = 1236699128843599933
+BOT_ID = 1540005946821185607
+STRANGER_ID = 999999999999999999
+
+
+class FakeDB:
+    """Minimal DB double with persistent storage that survives 'restarts'."""
+
+    def __init__(self, storage=None):
+        self.storage = storage if storage is not None else {
+            "facts": {}, "image_counts": {}, "knowledge": {},
+            "proactive": {}, "movies": {}, "movie_schedule": {},
+            "bored": {}, "bored_rolls": {},
+        }
+        self.pool = object()
+        self._lock = asyncio.Lock()
+
+    # --- facts -----------------------------------------------------
+    async def upsert_preference_fact(self, guild_id, user_id, fact_key, fact_value,
+                                     share_scope="private", confidence=0.95,
+                                     source="user"):
+        key = mc.normalize_fact_key(fact_key)
+        bucket = self.storage["facts"].setdefault((guild_id, user_id), {})
+        old = bucket.get(key, {}).get("fact_value")
+        bucket[key] = {
+            "fact_key": key,
+            "fact_value": mc.merge_fact_values(old, fact_value),
+            "confidence": confidence,
+            "share_scope": share_scope,
+            "source": source,
+        }
+        return True
+
+    async def save_user_fact(self, guild_id, user_id, fact_key, fact_value,
+                             confidence=0.8, source="ai", share_scope="private"):
+        key = mc.normalize_fact_key(fact_key)
+        bucket = self.storage["facts"].setdefault((guild_id, user_id), {})
+        bucket[key] = {
+            "fact_key": key, "fact_value": fact_value[:300],
+            "confidence": confidence, "share_scope": share_scope, "source": source,
+        }
+        return True
+
+    def _visible(self, guild_id, user_id, viewer_id):
+        facts = list(self.storage["facts"].get((guild_id, user_id), {}).values())
+        if viewer_id != user_id:
+            facts = [f for f in facts if f["share_scope"] in ("on_ask", "public")]
+        return sorted(facts, key=lambda f: f["confidence"], reverse=True)
+
+    async def get_user_facts(self, guild_id, user_id, limit=20):
+        return self._visible(guild_id, user_id, user_id)[:limit]
+
+    async def get_user_facts_for_viewer(self, guild_id, user_id, viewer_id, limit=20):
+        return self._visible(guild_id, user_id, viewer_id)[:limit]
+
+    # --- image quota -----------------------------------------------
+    async def consume_image_slot(self, guild_id, user_id, quota_date, max_slots=2):
+        async with self._lock:
+            key = (guild_id, user_id, str(quota_date))
+            current = self.storage["image_counts"].get(key, 0)
+            if current >= max_slots:
+                return (False, current)
+            self.storage["image_counts"][key] = current + 1
+            return (True, current + 1)
+
+    # --- proactive --------------------------------------------------
+    async def get_recent_proactive_messages(self, guild_id, channel_id, limit=20):
+        return list(reversed(self.storage["proactive"].get((guild_id, channel_id), [])))[:limit]
+
+    async def save_proactive_message(self, guild_id, channel_id, message_text):
+        self.storage["proactive"].setdefault((guild_id, channel_id), []).append(message_text)
+        return True
+
+    async def update_proactive_state(self, guild_id, channel_id, is_human=False, is_proactive=False):
+        return True
+
+    async def get_proactive_channels(self, guild_id):
+        return []
+
+    # --- bored ------------------------------------------------------
+    async def claim_bored_interaction(self, message_id, user_id, choice):
+        async with self._lock:
+            row = self.storage["bored"].get(message_id)
+            if not row or row["status"] != "pending":
+                return None
+            row.update({"status": "claimed", "choice": choice, "actor_user_id": user_id})
+            return dict(row)
+
+    async def save_bored_interaction(self, guild_id, channel_id, message_id):
+        self.storage["bored"][message_id] = {
+            "message_id": message_id, "guild_id": guild_id,
+            "channel_id": channel_id, "status": "pending",
+        }
+        return True
+
+    async def get_pending_bored_interactions(self):
+        return [r for r in self.storage["bored"].values() if r["status"] == "pending"]
+
+    # --- movies -----------------------------------------------------
+    async def count_movies_since(self, guild_id, since_dt):
+        return len(self.storage["movies"].get(guild_id, []))
+
+    async def get_movie_schedule(self, guild_id):
+        return self.storage["movie_schedule"].get(guild_id)
+
+    async def get_recent_movie_keys(self, guild_id, limit=60):
+        return self.storage["movies"].get(guild_id, [])[:limit]
+
+    async def record_movie(self, guild_id, movie_name, movie_key, min_gap_hours=6.0):
+        self.storage["movies"].setdefault(guild_id, []).append(
+            {"movie_key": movie_key, "movie_name": movie_name}
+        )
+        return True
+
+    # --- knowledge --------------------------------------------------
+    async def list_knowledge(self, guild_id, scope=None, category=None, limit=25):
+        return list(self.storage["knowledge"].values())[:limit]
+
+    async def upsert_knowledge(self, guild_id, scope, category, key, value, source="admin"):
+        self.storage["knowledge"][key] = {
+            "scope": scope, "category": category, "knowledge_key": key,
+            "knowledge_value": value, "source": source,
+        }
+        return True
+
+    async def close(self):
+        return None
+
+
+class FakeAuthor:
+    def __init__(self, user_id, display_name="Member"):
+        self.id = user_id
+        self.display_name = display_name
+        self.name = display_name
+
+
+class FakeMessage:
+    def __init__(self, content, author_id, display_name="Member"):
+        self.content = content
+        self.author = FakeAuthor(author_id, display_name)
+
+
+class NewBot:
+    """Helper that always builds a fresh bot with a chosen DB double."""
+
+    def __init__(self, db):
+        self.instance = bot_module.ZaboorBot()
+        self.instance.db = db
+
+
+class LaraMemoryRegression(unittest.IsolatedAsyncioTestCase):
+    async def test_full_lara_scenario_survives_restart(self):
+        db = FakeDB()
+        storage = db.storage
+        first = NewBot(db).instance
+        message = FakeMessage(
+            "انا بلعب العاب باربي ورعب، احفظ هالشي عني اذا حدا سألك",
+            LARA_ID, "Lara"
+        )
+
+        wanted, saved, scope = await first._remember_explicit_information(GUILD_ID, message)
+        self.assertTrue(wanted, "save request must be detected")
+        self.assertTrue(saved, "storage must report success")
+        self.assertEqual(scope, "on_ask", "'if anyone asks' must grant on-ask sharing")
+
+        # Simulate a full bot restart: new instance, same persisted storage.
+        restarted = NewBot(FakeDB(storage)).instance
+        question = "شو بتلعب لارا ألعاب <@1467491976457883792>؟"
+        target = await restarted._resolve_fact_target(GUILD_ID, question, SULIM_ID, BOT_ID)
+        self.assertEqual(target, LARA_ID, "mention must resolve to Lara, not the asker")
+
+        facts = await restarted._facts_block_for(GUILD_ID, target, SULIM_ID)
+        self.assertIn("Barbie games", facts)
+        self.assertIn("Horror games", facts)
+
+        prompt = restarted.get_system_prompt_with_mood("normal", "", question, "", facts_block=facts)
+        self.assertIn("Barbie games", prompt)
+        self.assertIn("Horror games", prompt)
+
+        # 'on_ask' is shareable when someone asks; purely private facts are not.
+        await restarted.db.save_user_fact(
+            GUILD_ID, LARA_ID, "private_note", "هالشي بيني وبين زعبور بس",
+            share_scope="private"
+        )
+        leaked = await restarted._facts_block_for(GUILD_ID, LARA_ID, STRANGER_ID)
+        self.assertNotIn("هالشي بيني وبين زعبور بس", leaked)
+        self.assertIn("Barbie games", leaked)
+
+        # Repetition of the same statement must not duplicate stored values.
+        await restarted._remember_explicit_information(GUILD_ID, message)
+        stored = await restarted.db.get_user_facts(GUILD_ID, LARA_ID)
+        games = [f for f in stored if f["fact_key"] == "favorite_games"]
+        self.assertEqual(len(games), 1)
+        self.assertEqual(games[0]["fact_value"].count("Barbie games"), 1)
+
+
+class UnitTests(unittest.IsolatedAsyncioTestCase):
+    async def test_refusal_and_technical_failures_are_separate(self):
+        self.assertTrue(bot_module.GeminiClient._is_refusal_text("I can't help with that."))
+        self.assertTrue(bot_module.GeminiClient._is_refusal_text("ما بقدر ساعدك بهالطلب"))
+        self.assertFalse(bot_module.GeminiClient._is_refusal_text("Elden Ring لعبة حلوة"))
+        responder = bot_module.RefusalResponder()
+        refusal = responder.refusal_message()
+        technical = responder.technical_message()
+        self.assertIn(refusal, ac.REFUSAL_LINES)
+        self.assertIn(technical, ac.TECHNICAL_FAILURE_LINES)
+        self.assertNotEqual(refusal, technical)
+
+    async def test_rule_refusal_never_uses_technical_fallback(self):
+        responder = bot_module.RefusalResponder()
+        refused = bot_module.build_ai_reply(
+            bot_module.AIResponse("", "refusal"), False, lambda t: t, responder
+        )
+        failed = bot_module.build_ai_reply(
+            bot_module.AIResponse("", "error"), False, lambda t: t, responder
+        )
+        self.assertIn(refused, ac.REFUSAL_LINES)
+        self.assertIn(failed, ac.TECHNICAL_FAILURE_LINES)
+        self.assertNotEqual(refused, failed)
+        ok = bot_module.build_ai_reply(
+            bot_module.AIResponse("Elden Ring رهيب 🎮", "ok"),
+            False, lambda t: t, responder
+        )
+        self.assertEqual(ok, "Elden Ring رهيب 🎮")
+
+    async def test_mood_images_match_current_state(self):
+        cases = {
+            "normal": "mood/normal.png", "happy": "mood/happy.png",
+            "sad": "mood/sad.png", "tired": "mood/tired.png",
+            "sick": "mood/sick.png", "bored": "mood/bored.jpg",
+        }
+        for mood, expected in cases.items():
+            path, used_fallback = ac.mood_image_for(mood)
+            self.assertEqual(path, expected)
+            self.assertFalse(used_fallback)
+            self.assertTrue((PROJECT_DIR / path).is_file(), f"missing image {path}")
+        netflix_path, _ = ac.mood_image_for("tired", "netflix")
+        self.assertEqual(netflix_path, "mood/Movie.jpg")
+        self.assertTrue((PROJECT_DIR / netflix_path).is_file())
+
+        bot = NewBot(FakeDB()).instance
+        resolved = bot.mood_manager.get_mood_image_path(mood="tired", activity=None)
+        self.assertTrue(resolved.endswith("tired.png"))
+        movie_resolved = bot.mood_manager.get_mood_image_path(mood="tired", activity="netflix")
+        self.assertTrue(movie_resolved.endswith("Movie.jpg"))
+
+    async def test_english_only_presentation(self):
+        for mood in ("happy", "sad", "tired", "sick", "bored", "videogames", "normal"):
+            label = ac.display_mood(mood)
+            description = ac.display_mood_description(mood)
+            self.assertFalse(ac._ARABIC_RANGE.search(label))
+            self.assertFalse(ac._ARABIC_RANGE.search(description))
+        name = ac.presence_name("gaming", "لعبة عربية", "normal", "Gaming", "Watching a Movie")
+        self.assertFalse(ac._ARABIC_RANGE.search(name))
+        self.assertIn("Gaming", name)
+        self.assertNotIn("zabbor", name.lower())
+        self.assertNotIn("🎮 | /zaboor", name)
+
+    async def test_internal_emotions_are_not_in_mood_command(self):
+        source = (PROJECT_DIR / "bot.py").read_text(encoding="utf-8")
+        start = source.index("async def cmd_mood")
+        end = source.index("async def cmd_reset")
+        region = source[start:end]
+        self.assertNotIn("العواطف النشطة", region)
+        self.assertNotIn("active_emotions", region)
+        self.assertNotIn("affection=", region)
+
+    async def test_image_quota_two_per_day_and_concurrency(self):
+        db = FakeDB()
+        results = await asyncio.gather(*[db.consume_image_slot(GUILD_ID, LARA_ID, "2026-11-29") for _ in range(5)])
+        self.assertEqual(sum(1 for ok, _ in results if ok), 2)
+        self.assertEqual(sum(1 for ok, _ in results if not ok), 3)
+
+    async def test_proactive_variety(self):
+        recent = [ac.PROACTIVE_FALLBACK_LINES[0], ac.PROACTIVE_FALLBACK_LINES[1]]
+        self.assertTrue(ac.is_duplicate_message("يا جماعة شو هالهدوء؟ حسيت حالي دخلت سيرفر أشباح 😂", recent))
+        self.assertFalse(ac.is_duplicate_message("287934", recent))
+        fallback = ac.pick_proactive_fallback(recent)
+        self.assertNotIn(fallback, recent[:2])
+        self.assertTrue(any("\u0600" <= ch <= "\u06ff" for ch in fallback))
+
+    async def test_bored_single_winner_under_concurrent_clicks(self):
+        db = FakeDB()
+        await db.save_bored_interaction(GUILD_ID, 555, 7777)
+        claims = await asyncio.gather(
+            db.claim_bored_interaction(7777, LARA_ID, "green"),
+            db.claim_bored_interaction(7777, SULIM_ID, "red"),
+        )
+        winners = [c for c in claims if c]
+        self.assertEqual(len(winners), 1)
+        self.assertIn(winners[0]["choice"], ("green", "red"))
+        self.assertIsNone(await db.claim_bored_interaction(7777, STRANGER_ID, "green"))
+
+    async def test_bored_labels_are_two_to_four_words(self):
+        for pool in (ac.GREEN_BUTTON_LABELS, ac.RED_BUTTON_LABELS):
+            for label in pool:
+                words = len(label.split())
+                self.assertTrue(2 <= words <= 4, f"bad label: {label}")
+
+    async def test_knowledge_rejects_secret_like_values(self):
+        self.assertTrue(mc.looks_like_secret("sk-or-v1-abcdefghijklmnop"))
+        self.assertTrue(mc.looks_like_secret("my api key is 1234"))
+        self.assertFalse(mc.looks_like_secret("السيرفر فيه قناة ألعاب عامة"))
+
+    async def test_web_search_trigger_and_source_formatting(self):
+        self.assertTrue(wc.needs_web_search("شو آخر أخبار الألعاب؟"))
+        self.assertTrue(wc.needs_web_search("what is the latest RTX price"))
+        self.assertFalse(wc.needs_web_search("شو رأيك بلعبة Elden Ring؟"))
+        sources = [{"title": "Example", "site": "example.com", "url": "https://example.com/a"}]
+        formatted = wc.format_sources(sources)
+        self.assertIn("example.com", formatted)
+        self.assertIn("https://example.com/a", formatted)
+
+        class FakeWeb:
+            uri = "https://news.example.com/story"
+            title = "Story"
+
+        class FakeChunk:
+            web = FakeWeb()
+
+        class FakeCandidate:
+            grounding_metadata = type("M", (), {"grounding_chunks": [FakeChunk()]})()
+
+        class FakeResponse:
+            candidates = [FakeCandidate()]
+
+        extracted = wc.extract_grounding_sources(FakeResponse())
+        self.assertEqual(extracted[0]["url"], "https://news.example.com/story")
+
+    async def test_movie_deduplication(self):
+        self.assertTrue(ac.movies_too_similar("The Matrix", "the matrix"))
+        self.assertTrue(ac.movies_too_similar("Interstellar", "Interstellar "))
+        self.assertFalse(ac.movies_too_similar("Inception", "Interstellar"))
+        self.assertEqual(ac.normalize_movie_title("The Dark Knight"), "darkknight")
+
+    async def test_static_safety_guards(self):
+        bot_source = (PROJECT_DIR / "bot.py").read_text(encoding="utf-8")
+        db_source = (PROJECT_DIR / "database.py").read_text(encoding="utf-8")
+        dockerfile = (PROJECT_DIR / "Dockerfile").read_text(encoding="utf-8")
+        self.assertNotIn("bot3.py", dockerfile)
+        self.assertNotIn("🎮 | /zaboor", bot_source)
+        self.assertNotIn("DROP TABLE", db_source.upper())
+        self.assertNotIn("TRUNCATE", db_source.upper())
+        self.assertIn("deep_search", bot_source)
+        self.assertIn("zaboor_knowledge", bot_source)
+        self.assertIn("consume_image_slot", db_source)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

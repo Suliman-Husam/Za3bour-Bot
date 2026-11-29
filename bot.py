@@ -25,11 +25,32 @@ import math
 import asyncpg
 from typing import Dict, List, Optional, Tuple, Any
 from collections import deque, defaultdict
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone, date
 from pathlib import Path
 import aiohttp
 import io
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from PIL import Image
+
+# V7 pure helpers (dependency-free and unit-testable)
+from memory_core import (
+    SaveIntent, detect_save_request, extract_explicit_preferences,
+    extract_mentioned_user_id, extract_question_name, looks_like_secret,
+    merge_fact_values, normalize_fact_key, normalize_fact_text,
+)
+from activity_core import (
+    display_mood, display_mood_description, display_mood_emoji, display_activity,
+    mood_image_for, presence_name, english_or_fallback, IMAGE_FALLBACK,
+    pick_line as pick_activity_line, REFUSAL_LINES, TECHNICAL_FAILURE_LINES,
+    PROACTIVE_STYLE_HINTS, pick_proactive_fallback, is_duplicate_message,
+    pick_bored_line, pick_button_label, normalize_movie_title, movies_too_similar,
+    BORED_RESULT_IMAGES, BORED_INITIAL_IMAGE, MOOD_EMOJIS,
+)
+from web_core import (
+    needs_web_search, extract_grounding_sources, format_sources,
+    site_name_from_url, search_failure_notice, deep_search_report_sections,
+)
 
 import discord
 from discord import app_commands
@@ -90,13 +111,56 @@ EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "text-embedding-004")
 PROACTIVE_INTERVAL_HOURS = int(os.getenv("PROACTIVE_INTERVAL_HOURS", "2"))
 PROACTIVE_CHECK_INTERVAL_SECONDS = int(os.getenv("PROACTIVE_CHECK_INTERVAL_SECONDS", "300"))
 
-# Lifestyle Settings
+# Lifestyle Settings — gaming must stay clearly more common than movies
 LIFESTYLE_WEIGHTS = {
-    "gaming": float(os.getenv("LIFESTYLE_WEIGHT_GAMING", "0.40")),
-    "netflix": float(os.getenv("LIFESTYLE_WEIGHT_NETFLIX", "0.35")),
-    "rest": float(os.getenv("LIFESTYLE_WEIGHT_REST", "0.15")),
+    "gaming": float(os.getenv("LIFESTYLE_WEIGHT_GAMING", "0.50")),
+    "netflix": float(os.getenv("LIFESTYLE_WEIGHT_NETFLIX", "0.20")),
+    "rest": float(os.getenv("LIFESTYLE_WEIGHT_REST", "0.20")),
     "other": float(os.getenv("LIFESTYLE_WEIGHT_OTHER", "0.10")),
 }
+
+# V7 settings
+IMAGE_DAILY_LIMIT = max(1, int(os.getenv("IMAGE_DAILY_LIMIT", "2")))
+IMAGE_LIMIT_TIMEZONE = os.getenv("IMAGE_LIMIT_TIMEZONE", "Europe/Berlin")
+try:
+    IMAGE_TZ = ZoneInfo(IMAGE_LIMIT_TIMEZONE)
+except (ZoneInfoNotFoundError, ValueError):
+    print(f"[CONFIG] Invalid IMAGE_LIMIT_TIMEZONE={IMAGE_LIMIT_TIMEZONE}; using UTC")
+    IMAGE_TZ = timezone.utc
+
+BORED_DAILY_PROBABILITY = float(os.getenv("BORED_DAILY_PROBABILITY", "0.10"))
+BORED_CHECK_INTERVAL_SECONDS = int(os.getenv("BORED_CHECK_INTERVAL_SECONDS", "300"))
+BORED_CHANNEL_ID = int(os.getenv("BORED_CHANNEL_ID", "0") or 0)
+
+WEB_SEARCH_ENABLED = os.getenv("WEB_SEARCH_ENABLED", "true").lower() in ("1", "true", "yes")
+DEEP_SEARCH_TIMEOUT_SECONDS = int(os.getenv("DEEP_SEARCH_TIMEOUT_SECONDS", "600"))
+DEEP_SEARCH_MAX_TOKENS = int(os.getenv("DEEP_SEARCH_MAX_TOKENS", "4000"))
+
+MOVIE_MIN_GAP_HOURS = float(os.getenv("MOVIE_MIN_GAP_HOURS", "6"))
+MOVIE_MAX_PER_24H = max(1, int(os.getenv("MOVIE_MAX_PER_24H", "2")))
+MOVIE_SUGGEST_ATTEMPTS = max(2, int(os.getenv("MOVIE_SUGGEST_ATTEMPTS", "4")))
+
+PROACTIVE_MAX_ATTEMPTS = max(1, int(os.getenv("PROACTIVE_MAX_ATTEMPTS", "3")))
+PROACTIVE_SIMILARITY_THRESHOLD = float(os.getenv("PROACTIVE_SIMILARITY_THRESHOLD", "0.72"))
+
+IMAGE_LIMIT_LINES = (
+    "خلص يا فنان، استهلكت حصتك من الصور لليوم 😂📸 بكرا منفتحلك المعرض من جديد!",
+    "يا زلمة، يومك صار فيه صورتين بس 😂 كفى هيك، المعرض بكرا",
+    "حصتك انتهت من الصور 😅 بدي أرتّب شوي، بكرا ترجع الكاميرا",
+    "يومك صار صورتين؟ لا لا، القانون يقول صورتين بس يا جميل 📸😂",
+)
+IMAGE_LIMIT_DELETE_FAIL_LINES = (
+    "استهلكت حصتك من الصور 😅 ما قدرت أحذف المرفق، رجّيها لحالك",
+    "يا فنان، الصورة الزايدة ما انحذفت مني 😔 شيلها إنت بالمرجع",
+)
+
+MEMORY_SAVE_FAIL_LINES = (
+    "يا زلمة، كلامك وصلني بس الذاكرة تعثرت شوي 😅 جربها معي بعد دقيقة",
+    "حفظت المعلومة عندي؟ لا، صار عطل بالتخزين 😔 ما بدي أكذب عليك",
+    "الذاكرة رفضت تكتب هالمرة 😭 رجّعلي المعلومة بعد شوي",
+)
+
+BASE_DIR = Path(__file__).resolve().parent
 
 if not DISCORD_TOKEN:
     raise ValueError("❌ DISCORD_TOKEN غير موجود في ملف .env")
@@ -331,6 +395,7 @@ class MoodManager:
         self._last_day_tired_date: Optional[date] = None
         self._last_night_tired_date: Optional[date] = None
         self._videogames_override = False
+        self._bored_override = False
 
     def set_bot(self, bot):
         self.bot = bot
@@ -343,23 +408,32 @@ class MoodManager:
     @property
     def current_mood(self) -> str:
         if self._videogames_override: return "videogames"
+        if self._bored_override: return "bored"
         self.emotions.apply_decay()
         return self.emotions.dominant_mood
 
     @current_mood.setter
     def current_mood(self, value: str):
+        # Explicit state changes must win over a previously reinforced emotion.
+        # Resetting other axes prevents ties (e.g. happy 0.85 vs tired 0.85)
+        # from silently resolving to the wrong image/mood.
+        self._videogames_override = False
+        self._bored_override = False
         if value == "videogames":
             self._videogames_override = True
             return
-        self._videogames_override = False
-        mapping = {"happy": "joy", "sad": "sadness", "mad": "anger", "excited": "excitement", "tired": "tiredness", "sick": "sickness", "love": "affection"}
-        if value in mapping:
-            setattr(self.emotions, mapping[value], 0.85)
-            self.emotions._recompute_dominant()
-        else:
+        if value == "bored":
+            self._bored_override = True
             for k, v in EmotionalVector.BASELINE.items():
                 setattr(self.emotions, k, v)
             self.emotions._recompute_dominant()
+            return
+        mapping = {"happy": "joy", "sad": "sadness", "mad": "anger", "excited": "excitement", "tired": "tiredness", "sick": "sickness", "love": "affection"}
+        for k, v in EmotionalVector.BASELINE.items():
+            setattr(self.emotions, k, v)
+        if value in mapping:
+            setattr(self.emotions, mapping[value], 0.95)
+        self.emotions._recompute_dominant()
 
     @property
     def previous_mood(self) -> str:
@@ -404,6 +478,7 @@ class MoodManager:
             parts.append(f"النشاط: يشاهد {self.current_movie} (منذ {elapsed} دقيقة)")
             if self.previous_movie: parts.append(f"آخر فيلم سابق: {self.previous_movie}")
         elif self.current_activity == "nothing": parts.append("النشاط: ما عم يعمل شي، قاعد فاضي")
+        elif self.current_mood == "bored": parts.append("الحالة: مملّ وبده حدا يكلّمه")
         elif self.current_mood == "tired": parts.append("الحالة: نعسان/تعبان")
         elif self.current_mood == "sick": parts.append("الحالة: مريض/تعبان شوي")
         else: parts.append("النشاط: عادي")
@@ -789,7 +864,8 @@ class MoodManager:
         self.recent_messages.append((text, target, scores.copy(), mood, time.time()))
 
     def get_mood_label(self) -> str: return self.current_mood
-    def get_mood_emoji(self) -> str: return {"mad": "😠", "happy": "😊", "sad": "😢", "excited": "🔥", "videogames": "🎮", "tired": "😴", "sick": "🤒", "love": "❤️", "normal": "😐"}.get(self.current_mood, "😐")
+    def get_mood_emoji(self, mood: Optional[str] = None) -> str:
+        return display_mood_emoji(mood if mood is not None else self.current_mood)
 
     def get_mood_instruction(self) -> str:
         return {
@@ -801,15 +877,31 @@ class MoodManager:
             "tired": "أنت نعسان/تعبان حالياً. اختصر ردودك، طاقتك منخفضة، استخدم إيموجي 😴، لا تكن متحمساً. إذا سألك أحد عن حالك اعترف أنك نعسان.",
             "sick": "أنت مريض/تعبان صحياً حالياً. كن هادئاً، صوتك واطي، استخدم إيموجي 🤒. اشكِ بلطف أنك مو ناقصك نوم أو عندك صداع/حرارة. لا تكن متحمساً، ولا تكن نشيطاً، ولا تقترح نشاطات.",
             "love": "كن ودوداً ولطيفاً جداً، استخدم تعابير عاطفية خفيفة، ابتسم في ردودك.",
+            "bored": "أنت مملّ حالياً. كن خفيفاً واسأل العضو يكلّمك أو يقترح شي تفعله، بدون إزعاج.",
             "normal": "كن طبيعياً ومعتدلاً، وازن بين الفكاهة والجدية."
         }.get(self.current_mood, "كن طبيعياً ومعتدلاً، وازن بين الفكاهة والجدية.")
 
-    def get_mood_image_path(self) -> Optional[str]:
-        path = {"mad": "mood/mad.png", "happy": "mood/happy.png", "sad": "mood/sad.png", "excited": "mood/exited.png", "videogames": "mood/videogames.png", "tired": "mood/tired.png", "sick": "mood/sick.png", "love": "mood/love.png", "normal": "mood/normal.png"}.get(self.current_mood)
-        return path if path and os.path.exists(path) else None
+    def get_mood_image_path(self, mood: Optional[str] = None, activity: Optional[str] = None) -> Optional[str]:
+        """Resolve the image from the *current* mood/activity, with a safe fallback."""
+        mood = mood if mood is not None else self.current_mood
+        activity = activity if activity is not None else self.current_activity
+        path, used_fallback = mood_image_for(mood, activity)
+        full = BASE_DIR / path
+        if full.is_file():
+            return str(full)
+        if not used_fallback:
+            logger.error(f"[MOOD IMAGE] Missing image {path}; using fallback")
+        full = BASE_DIR / IMAGE_FALLBACK
+        if full.is_file():
+            return str(full)
+        logger.error("[MOOD IMAGE] Fallback image missing; command will render without an image")
+        return None
 
-    def get_mood_description(self) -> str:
-        return {"mad": "زعبور منزعج شوي 😠", "happy": "زعبور مبسوط ومتحمس 😊", "sad": "زعبور حزين وهادي 😢", "excited": "زعبور متحمس كتير 🔥", "videogames": "زعبور عم يلعب فيديو غيمز 🎮", "tired": "زعبور نعسان وتعبان، بدو ينام 😴", "sick": "زعبور مريض شوي، تعبان وما عندو طاقة 🤒", "love": "زعبور حنون ومحب ❤️", "normal": "زعبور عادي، طبيعي 😐"}.get(self.current_mood, "زعبور بحالة عادية.")
+    def get_mood_description(self, mood: Optional[str] = None) -> str:
+        return display_mood_description(mood if mood is not None else self.current_mood)
+
+    def get_activity_label(self) -> str:
+        return display_activity(self.current_activity, self.current_game, self.current_movie)
 
 
 # ============================================================
@@ -1551,6 +1643,52 @@ class ConversationMemory:
 # ============================================================
 # 12. GeminiClient (V6: Embeddings + Vision)
 # ============================================================
+@dataclass
+class AIResponse:
+    """Result of an AI call, separating refusals from technical failures."""
+    text: str
+    status: str = "ok"  # ok | refusal | error
+    sources: list = None
+
+    def __post_init__(self):
+        if self.sources is None:
+            self.sources = []
+
+
+class RefusalResponder:
+    """Natural, non-repeating Shami refusals — never a technical error line."""
+
+    def __init__(self):
+        self._last_refusal: Optional[str] = None
+        self._last_technical: Optional[str] = None
+
+    def refusal_message(self) -> str:
+        line = pick_activity_line(REFUSAL_LINES, self._last_refusal)
+        self._last_refusal = line
+        return line
+
+    def technical_message(self) -> str:
+        line = pick_activity_line(TECHNICAL_FAILURE_LINES, self._last_technical)
+        self._last_technical = line
+        return line
+
+
+def build_ai_reply(ai_result: AIResponse, use_search: bool, sanitize_fn, responder: RefusalResponder) -> str:
+    """Single place that separates rule refusals from provider/connection errors."""
+    if ai_result.status == "refusal":
+        return responder.refusal_message()
+    if ai_result.status == "error":
+        return responder.technical_message()
+    response = sanitize_fn(ai_result.text) if sanitize_fn else (ai_result.text or "")
+    source_block = format_sources(ai_result.sources)
+    if source_block:
+        return f"{response}\n\n{source_block}" if response else source_block
+    if use_search:
+        notice = search_failure_notice()
+        return f"{response}\n\n{notice}" if response else notice
+    return response
+
+
 class GeminiClient:
     FACT_EXTRACTION_SYSTEM = """أنت نظام استخراج حقائق. من المحادثة التالية، استخرج أي حقائق شخصية عن المستخدم.
 أرجع JSON فقط بالصيغة:
@@ -1570,8 +1708,27 @@ class GeminiClient:
 
     def is_configured(self) -> bool: return self._ready
 
+    _REFUSAL_PATTERNS = (
+        re.compile(r"\b(?:i\s+can(?:'?t|not)|i\s+won'?t|i\s+must\s+decline|cannot\s+help|not\s+able\s+to\s+help|against\s+(?:my|the)\s+(?:rules|policy))\b", re.I),
+        re.compile(r"ما بقدر|ما أقدر|لا أستطيع|خارج حدودي|مخالف للقواعد|لا يمكنني مساعدتك|معذرة، لا|أعتذر، لا", re.I),
+    )
+
+    @classmethod
+    def _is_refusal_text(cls, text: str) -> bool:
+        value = (text or "").strip()
+        if not value:
+            return False
+        return any(pattern.search(value) for pattern in cls._REFUSAL_PATTERNS)
+
     async def ask(self, system_prompt: str, conversation_history: List[Dict[str, str]], user_message: str, temperature: float = 1.0, max_tokens: int = 3000, use_grounding: Optional[bool] = None) -> Optional[str]:
-        if not self._ready: return None
+        """Backwards-compatible text-only interface used by helpers/background tasks."""
+        result = await self.ask_detailed(system_prompt, conversation_history, user_message, temperature, max_tokens, use_grounding)
+        return result.text if result.status == "ok" else None
+
+    async def ask_detailed(self, system_prompt: str, conversation_history: List[Dict[str, str]], user_message: str, temperature: float = 1.0, max_tokens: int = 3000, use_grounding: Optional[bool] = None) -> AIResponse:
+        """Single AI call with explicit refusal/error separation and real sources."""
+        if not self._ready:
+            return AIResponse("", "error")
         try:
             contents = []
             for entry in conversation_history:
@@ -1582,16 +1739,39 @@ class GeminiClient:
             contents.append(genai_types.Content(role="user", parts=[genai_types.Part(text=user_message)]))
 
             config_kwargs = {"system_instruction": system_prompt, "temperature": temperature, "max_output_tokens": max_tokens}
-            should_ground = use_grounding if use_grounding is not None else self.enable_grounding
-            if should_ground: config_kwargs["tools"] = [genai_types.Tool(google_search=genai_types.GoogleSearch())]
+            should_ground = WEB_SEARCH_ENABLED and (use_grounding if use_grounding is not None else self.enable_grounding)
+            if should_ground:
+                config_kwargs["tools"] = [genai_types.Tool(google_search=genai_types.GoogleSearch())]
 
             config = genai_types.GenerateContentConfig(**config_kwargs)
             response = await self._client.aio.models.generate_content(model=self.model, contents=contents, config=config)
-            text = getattr(response, "text", None)
-            if text and text.strip(): return text.strip()
-            logger.warning("[GEMINI] empty response"); return None
+            sources = extract_grounding_sources(response)
+
+            finish_reason = ""
+            block_reason = ""
+            try:
+                candidates = getattr(response, "candidates", None) or []
+                if candidates:
+                    finish_reason = str(getattr(candidates[0], "finish_reason", "") or "")
+                feedback = getattr(response, "prompt_feedback", None)
+                if feedback is not None:
+                    block_reason = str(getattr(feedback, "block_reason", "") or "")
+            except Exception:
+                pass
+
+            upper = f"{finish_reason} {block_reason}".upper()
+            blocked = "SAFETY" in upper or "BLOCK" in upper or "RECITATION" in upper
+            text = getattr(response, "text", None) or ""
+
+            if blocked or self._is_refusal_text(text):
+                return AIResponse("", "refusal", sources)
+            if not text.strip():
+                logger.warning("[GEMINI] empty response")
+                return AIResponse("", "error", sources)
+            return AIResponse(text.strip(), "ok", sources)
         except Exception as e:
-            logger.error(f"[GEMINI] ask failed: {type(e).__name__}: {e}"); return None
+            logger.error(f"[GEMINI] ask failed: {type(e).__name__}: {e}")
+            return AIResponse("", "error")
 
     async def get_embedding(self, text: str) -> Optional[List[float]]:
         if not self._ready:
@@ -1788,32 +1968,104 @@ class LifestyleManager:
             if r <= cumulative: return k
         return "rest"
 
-    async def _generate_activity(self, activity_type: str) -> str:
+    async def _can_watch_movie(self) -> bool:
+        """Max 1-2 films per 24h, with a minimum gap persisted in the DB."""
+        if not self.bot.db or self.bot.db.pool is None or not self.bot.guilds:
+            return True
+        guild_id = self.bot.guilds[0].id
+        since = datetime.now(timezone.utc) - timedelta(hours=24)
+        try:
+            if await self.bot.db.count_movies_since(guild_id, since) >= MOVIE_MAX_PER_24H:
+                return False
+            schedule = await self.bot.db.get_movie_schedule(guild_id)
+            if schedule and schedule.get("next_allowed_at"):
+                next_at = schedule["next_allowed_at"]
+                if isinstance(next_at, str):
+                    next_at = datetime.fromisoformat(next_at.replace("Z", "+00:00"))
+                if next_at.tzinfo is None:
+                    next_at = next_at.replace(tzinfo=timezone.utc)
+                if datetime.now(timezone.utc) < next_at:
+                    return False
+        except Exception as e:
+            logger.error(f"[LIFESTYLE] movie gate error: {type(e).__name__}")
+        return True
+
+    async def _generate_movie(self) -> Optional[str]:
+        """AI-generated, deduplicated, persisted movie title (no fixed list)."""
+        if not self.bot.db or self.bot.db.pool is None or not self.bot.guilds:
+            return None
+        guild_id = self.bot.guilds[0].id
+        history = await self.bot.db.get_recent_movie_keys(guild_id, limit=80)
+        used = [str(item["movie_key"]) for item in history]
+        for attempt in range(MOVIE_SUGGEST_ATTEMPTS):
+            prompt = (
+                "Suggest the exact title of ONE real, well-known film. English only. "
+                f"Never repeat any of these: {used[:50]}. Return only the film title."
+            )
+            res = await self.bot.ai_client.ask(
+                system_prompt="You suggest real film titles. Reply with a title only.",
+                conversation_history=[], user_message=prompt, max_tokens=40,
+                use_grounding=False
+            )
+            if not res:
+                continue
+            title = " ".join(res.strip().replace('"', '').replace("'", "").split())[:200]
+            key = normalize_movie_title(title)
+            if not key:
+                continue
+            if any(movies_too_similar(key, old) for old in used):
+                continue
+            verified = await self.bot.ai_client.ask(
+                system_prompt="You verify film titles. Reply YES only for a real film, otherwise NO.",
+                conversation_history=[], user_message=f'Is "{title}" a real film?',
+                max_tokens=30, use_grounding=True
+            )
+            if verified and re.search(r"\bno\b|not a (?:real )?film|fictional", verified, re.I):
+                continue
+            if await self.bot.db.record_movie(guild_id, title, key, MOVIE_MIN_GAP_HOURS):
+                return english_or_fallback(title, "Watching a Movie")
+        return None
+
+    async def _generate_activity(self, activity_type: str) -> Optional[str]:
+        if activity_type == "netflix":
+            return await self._generate_movie()
         recent = []
         if self.bot.db and self.bot.guilds:
             try: recent = await self.bot.db.get_recent_activities(self.bot.guilds[0].id, 10)
             except Exception: pass
-        recent_str = ", ".join(recent) if recent else "لا يوجد"
-        prompt = f"اقترح اسم {activity_type} مناسب لشخصية جيمر سوري. لا تكرر هذه النشاطات الحديثة: {recent_str}. أعد الاسم فقط."
-        res = await self.bot.ai_client.ask(system_prompt="أنت زعبور. أعد الاسم فقط.", conversation_history=[], user_message=prompt, max_tokens=50)
-        
-        if res:
-            res = res.strip().replace('"', '').replace("'", "")
-            if any(res.lower() == r.lower() for r in recent):
-                if activity_type == "gaming": res = random.choice(PRESENCE_GAMES)
-                elif activity_type == "netflix": res = random.choice(NETFLIX_MOVIES)
-                else: res = "الراحة"
-            return res
-        if activity_type == "gaming": return random.choice(PRESENCE_GAMES)
-        elif activity_type == "netflix": return random.choice(NETFLIX_MOVIES)
-        return "الراحة"
+        recent_str = ", ".join(recent) if recent else "none"
+        for attempt in range(3):
+            prompt = (
+                f"Suggest one short English name for a {activity_type} activity of a gamer. "
+                f"Do not repeat: {recent_str}. Return only the name."
+            )
+            res = await self.bot.ai_client.ask(
+                system_prompt="You name activities. Reply with the name only.",
+                conversation_history=[], user_message=prompt, max_tokens=30,
+                use_grounding=False
+            )
+            if res:
+                candidate = english_or_fallback(
+                    " ".join(res.strip().replace('"', '').replace("'", "").split()),
+                    "Gaming" if activity_type == "gaming" else "Resting"
+                )
+                if not any(candidate.lower() == r.lower() for r in recent):
+                    return candidate
+        if activity_type == "gaming":
+            return random.choice(PRESENCE_GAMES)
+        return "Resting"
 
     async def _apply_presence(self, activity_type: str, name: str):
         try:
-            if activity_type == "gaming": activity = discord.Game(name=name)
-            elif activity_type == "netflix": activity = discord.Activity(type=discord.ActivityType.watching, name=name)
-            elif activity_type == "rest": activity = discord.CustomActivity(name="Tired", emoji="😴")
-            else: activity = discord.Game(name="🎮 | /zaboor")
+            mood = self.bot.mood_manager.get_mood_label()
+            label = presence_name(activity_type, name, mood)
+            if activity_type == "gaming":
+                activity = discord.Game(name=label)
+            elif activity_type == "netflix":
+                activity = discord.Activity(type=discord.ActivityType.watching, name=label)
+            else:
+                emoji = "😴" if activity_type == "rest" else "🎮"
+                activity = discord.CustomActivity(name=label, emoji=emoji)
             await self.bot.change_presence(activity=activity)
         except Exception as e:
             logger.error(f"[LIFESTYLE] presence failed: {type(e).__name__}")
@@ -1823,7 +2075,14 @@ class LifestyleManager:
         while self._running:
             try:
                 act_type = self._pick_activity_type()
+                if act_type == "netflix" and not await self._can_watch_movie():
+                    act_type = "gaming"
                 name = await self._generate_activity(act_type)
+                if act_type == "netflix" and not name:
+                    act_type = "gaming"
+                    name = await self._generate_activity("gaming")
+                if not name:
+                    name = "Idle"
 
                 if self._current_activity_id and self.bot.db:
                     await self.bot.db.log_activity_end(self._current_activity_id)
@@ -1882,12 +2141,33 @@ class ProactiveManager:
 
                         if last_human and (now - last_human).total_seconds() > (PROACTIVE_INTERVAL_HOURS * 3600):
                             if not last_proactive or (now - last_proactive).total_seconds() > (PROACTIVE_INTERVAL_HOURS * 3600):
-                                prompt = f"القناة #{channel.name} صامتة منذ ساعتين. اكتب رسالة قصيرة لتنشيطها بأسلوبك."
-                                res = await self.bot.ai_client.ask(system_prompt="أنت زعبور. اكتب رسالة قصيرة.", conversation_history=[], user_message=prompt, max_tokens=100)
-                                if res:
-                                    await channel.send(res)
-                                    await self.bot.db.update_proactive_state(guild.id, ch_id, is_proactive=True)
-                                    logger.info(f"[PROACTIVE] Sent to {channel.name}")
+                                recent = []
+                                if self.bot.db.pool is not None:
+                                    recent = await self.bot.db.get_recent_proactive_messages(guild.id, ch_id, limit=20)
+                                generated = None
+                                for attempt in range(PROACTIVE_MAX_ATTEMPTS):
+                                    hint = pick_activity_line(PROACTIVE_STYLE_HINTS)
+                                    prompt = (
+                                        f"القناة #{channel.name} صامتة من فترة. اكتب رسالة قصيرة جداً (جملة أو جملتين) "
+                                        "بلهجة سورية شامية عفوية ومرحة، كأنك قررت تحكي من نفسك بدون مناسبة. "
+                                        f"زاوية هذه المرة: {hint} "
+                                        f"لا تستخدم تحية رسمية، ولا تكرر هذه الرسائل: {recent[-6:]}"
+                                    )
+                                    res = await self.bot.ai_client.ask(
+                                        system_prompt="أنت زعبور، جيمر سوري. اكتب رسالة شامية قصيرة جداً وغير رسمية.",
+                                        conversation_history=[], user_message=prompt,
+                                        max_tokens=120, use_grounding=False
+                                    )
+                                    if res and not is_duplicate_message(res, recent, PROACTIVE_SIMILARITY_THRESHOLD):
+                                        generated = res.strip()[:300]
+                                        break
+                                if not generated:
+                                    generated = pick_proactive_fallback(recent)
+                                await channel.send(generated)
+                                if self.bot.db.pool is not None:
+                                    await self.bot.db.save_proactive_message(guild.id, ch_id, generated)
+                                await self.bot.db.update_proactive_state(guild.id, ch_id, is_proactive=True)
+                                logger.info(f"[PROACTIVE] Sent to {channel.name}")
             except Exception as e:
                 logger.error(f"[PROACTIVE] loop error: {type(e).__name__}")
             await asyncio.sleep(PROACTIVE_CHECK_INTERVAL_SECONDS)
@@ -2035,6 +2315,278 @@ class ModerationSystem:
                 except Exception: pass
 
 # ============================================================
+# 14.1 Bored interaction view (V7)
+# ============================================================
+class BoredView(discord.ui.View):
+    """Two-button view; only the first reaction is accepted, even concurrently."""
+
+    def __init__(self, bot, guild_id: int, channel_id: int, message_id: int = None):
+        super().__init__(timeout=None)
+        self.bot = bot
+        self.guild_id = guild_id
+        self.channel_id = channel_id
+        self.message_id = message_id
+        self.green = discord.ui.Button(
+            label=pick_button_label("green"), style=discord.ButtonStyle.green,
+            custom_id=f"bored:green:{guild_id}:{channel_id}"
+        )
+        self.red = discord.ui.Button(
+            label=pick_button_label("red"), style=discord.ButtonStyle.red,
+            custom_id=f"bored:red:{guild_id}:{channel_id}"
+        )
+        self.green.callback = self._on_green
+        self.red.callback = self._on_red
+        self.add_item(self.green)
+        self.add_item(self.red)
+
+    async def _on_green(self, interaction: discord.Interaction):
+        await self._react(interaction, "green")
+
+    async def _on_red(self, interaction: discord.Interaction):
+        await self._react(interaction, "red")
+
+    async def _react(self, interaction: discord.Interaction, choice: str):
+        if not interaction.guild or interaction.guild.id != self.guild_id:
+            try: await interaction.response.send_message("هالتفاعل لسيرفر تاني 😅", ephemeral=True)
+            except Exception: pass
+            return
+        message_id = self.message_id or interaction.message.id
+        self.message_id = message_id
+        claim = None
+        if self.bot.db and self.bot.db.pool is not None:
+            claim = await self.bot.db.claim_bored_interaction(message_id, interaction.user.id, choice)
+        else:
+            async with self.bot._bored_lock:
+                current = self.bot._bored_memory.get(message_id)
+                if current and current.get("status") == "pending":
+                    current.update({"status": "claimed", "choice": choice, "actor_user_id": interaction.user.id})
+                    claim = dict(current)
+        if not claim:
+            try:
+                await interaction.response.send_message("خلاص، زعبور أخذ تفاعله 😂 ما في مجال لثاني", ephemeral=True)
+            except Exception:
+                pass
+            return
+
+        self.green.disabled = True
+        self.red.disabled = True
+        new_mood = "happy" if choice == "green" else "sad"
+        line = pick_bored_line(new_mood)
+        color = discord.Color.green() if choice == "green" else discord.Color.red()
+        embed = discord.Embed(
+            title="🎭 Za3bour — " + display_mood(new_mood),
+            description=line,
+            color=color,
+        )
+        image_path = BASE_DIR / BORED_RESULT_IMAGES[choice]
+        attachments = []
+        if image_path.is_file():
+            attachments = [discord.File(str(image_path), filename="reaction.png")]
+            embed.set_image(url="attachment://reaction.png")
+
+        self.bot.mood_manager.apply_mood_state(new_mood, f"bored_button:{choice}", 1800)
+        try:
+            await self.bot.change_presence(activity=discord.CustomActivity(
+                name=display_mood(new_mood), emoji=display_mood_emoji(new_mood)
+            ))
+        except Exception:
+            pass
+
+        actor_id = interaction.user.id
+        if choice == "green":
+            self.bot.mood_manager.emotions.reinforce("affection", 0.25)
+            self.bot.mood_manager._reset_user_annoyance(actor_id)
+        else:
+            self.bot.mood_manager.emotions.reinforce("sadness", 0.15)
+            try: self.bot.mood_manager._record_annoyance(actor_id)
+            except Exception: pass
+
+        if self.bot.db and self.bot.db.pool is not None:
+            try:
+                await self.bot.db.save_user_fact(
+                    self.guild_id, actor_id, "bored_interaction",
+                    f"made Za3bour {display_mood(new_mood)}", 0.8,
+                    "bored_interaction", "private"
+                )
+            except Exception as e:
+                logger.error(f"[BORED] memory save failed: {type(e).__name__}")
+        else:
+            async with self.bot._bored_lock:
+                entry = self.bot._bored_memory.setdefault(message_id, {})
+                entry["memory_note"] = {"user_id": actor_id, "mood": new_mood}
+
+        try:
+            await interaction.response.edit_message(embed=embed, attachments=attachments, view=self)
+        except Exception:
+            try: await interaction.response.send_message(line, ephemeral=True)
+            except Exception: pass
+
+
+# ============================================================
+# 14.2 Deep search interactive flow (V7)
+# ============================================================
+@dataclass
+class DeepSearchSession:
+    user_id: int
+    topic: str = "General"
+    question: str = ""
+    focus: str = ""
+    detail: str = "Standard"
+    state: str = "setup"  # setup | ready | searching | done
+    created_at: float = field(default_factory=time.time)
+
+    def is_expired(self) -> bool:
+        return time.time() - self.created_at > DEEP_SEARCH_TIMEOUT_SECONDS
+
+
+class DeepSearchSetupView(discord.ui.View):
+    def __init__(self, bot, session: DeepSearchSession):
+        super().__init__(timeout=DEEP_SEARCH_TIMEOUT_SECONDS)
+        self.bot = bot
+        self.session = session
+        options = [
+            discord.SelectOption(label="أخبار وتحديثات", value="News & Updates"),
+            discord.SelectOption(label="عتاد وتقنية", value="Hardware & Tech"),
+            discord.SelectOption(label="ألعاب", value="Gaming"),
+            discord.SelectOption(label="سيرفر وقضايا عامة", value="Community"),
+            discord.SelectOption(label="موضوع عام", value="General"),
+        ]
+        self.select = discord.ui.Select(placeholder="اختر موضوع البحث", options=options, custom_id=f"deep:topic:{session.user_id}")
+        self.select.callback = self._on_select
+        self.button = discord.ui.Button(label="✏️ اكتب سؤالك", style=discord.ButtonStyle.primary, custom_id=f"deep:form:{session.user_id}")
+        self.button.callback = self._on_form
+        self.add_item(self.select)
+        self.add_item(self.button)
+
+    async def _owner_ok(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.session.user_id or self.session.is_expired():
+            try:
+                await interaction.response.send_message("هالجلسة تبع عضو ثاني أو انتهت 😅 ابدأ بحث جديد.", ephemeral=True)
+            except Exception:
+                pass
+            return False
+        return True
+
+    async def _on_select(self, interaction: discord.Interaction):
+        if not await self._owner_ok(interaction):
+            return
+        self.session.topic = self.select.values[0] if self.select.values else self.session.topic
+        embed = discord.Embed(
+            title="🔎 Deep Search — جاهز",
+            description=f"الموضوع: **{self.session.topic}**\nالآن اضغط الزر واكتب لي سؤالك بالتفصيل.",
+            color=discord.Color.blurple(),
+        )
+        await interaction.response.edit_message(embed=embed, view=self)
+
+    async def _on_form(self, interaction: discord.Interaction):
+        if not await self._owner_ok(interaction):
+            return
+        await interaction.response.send_modal(DeepSearchModal(self.bot, self.session))
+
+    async def on_timeout(self):
+        for child in self.children:
+            child.disabled = True
+
+
+class DeepSearchModal(discord.ui.Modal, title="تفاصيل البحث العميق"):
+    question = discord.ui.TextInput(
+        label="السؤال الرئيسي", style=discord.TextStyle.paragraph,
+        placeholder="اكتب السؤال اللي بدك تبحث عنه...", max_length=600
+    )
+    focus = discord.ui.TextInput(
+        label="الجوانب المهمة (اختياري)", style=discord.TextStyle.short,
+        placeholder="مثلاً: المواصفات، الأسعار، المصادر", required=False, max_length=300
+    )
+    detail = discord.ui.TextInput(
+        label="مستوى التفاصيل", style=discord.TextStyle.short,
+        placeholder="مختصر / عادي / مفصّل", required=False, max_length=40
+    )
+
+    def __init__(self, bot, session: DeepSearchSession):
+        super().__init__()
+        self.bot = bot
+        self.session = session
+        self.detail.default = "Standard"
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if interaction.user.id != self.session.user_id:
+            await interaction.response.send_message("هالجلسة مو تبعك 😅", ephemeral=True)
+            return
+        self.session.question = str(self.question.value).strip()
+        self.session.focus = str(self.focus.value).strip() or "لا يوجد"
+        self.session.detail = str(self.detail.value).strip() or "Standard"
+        self.session.state = "ready"
+        embed = discord.Embed(
+            title="🔎 Deep Search — راجع طلبك",
+            description=(
+                f"**الموضوع:** {self.session.topic}\n"
+                f"**السؤال:** {self.session.question}\n"
+                f"**التركيز:** {self.session.focus}\n"
+                f"**التفاصيل:** {self.session.detail}\n\n"
+                "أكّد قبل ما أبدأ البحث."
+            ),
+            color=discord.Color.gold(),
+        )
+        await interaction.response.send_message(
+            embed=embed, view=DeepSearchConfirmView(self.bot, self.session), ephemeral=True
+        )
+
+
+class DeepSearchConfirmView(discord.ui.View):
+    def __init__(self, bot, session: DeepSearchSession):
+        super().__init__(timeout=DEEP_SEARCH_TIMEOUT_SECONDS)
+        self.bot = bot
+        self.session = session
+        self.confirm = discord.ui.Button(label="✅ ابدأ البحث", style=discord.ButtonStyle.green, custom_id=f"deep:confirm:{session.user_id}")
+        self.edit = discord.ui.Button(label="✏️ تعديل", style=discord.ButtonStyle.gray, custom_id=f"deep:edit:{session.user_id}")
+        self.confirm.callback = self._on_confirm
+        self.edit.callback = self._on_edit
+        self.add_item(self.confirm)
+        self.add_item(self.edit)
+
+    async def _owner_ok(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.session.user_id or self.session.is_expired():
+            try:
+                await interaction.response.send_message("انتهت الجلسة أو مو تبعك 😅", ephemeral=True)
+            except Exception:
+                pass
+            return False
+        return True
+
+    async def _on_confirm(self, interaction: discord.Interaction):
+        if not await self._owner_ok(interaction):
+            return
+        async with self.bot._deep_lock:
+            if self.session.state != "ready":
+                try:
+                    await interaction.response.send_message("البحث بلش قبل كذا، ما رح أكرره 😅", ephemeral=True)
+                except Exception:
+                    pass
+                return
+            self.session.state = "searching"
+        self.confirm.disabled = True
+        self.edit.disabled = True
+        await interaction.response.edit_message(
+            content="⏳ جاري البحث...", embed=None, view=self
+        )
+        await self.bot._run_deep_search(interaction, self.session)
+
+    async def _on_edit(self, interaction: discord.Interaction):
+        if not await self._owner_ok(interaction):
+            return
+        async with self.bot._deep_lock:
+            self.session.state = "setup"
+        await interaction.response.send_message(
+            "تمّ، عدّل الطلب من هنا:",
+            view=DeepSearchSetupView(self.bot, self.session), ephemeral=True
+        )
+
+    async def on_timeout(self):
+        for child in self.children:
+            child.disabled = True
+
+
+# ============================================================
 # 15. ZaboorBot
 # ============================================================
 class ZaboorBot(commands.Bot):
@@ -2044,6 +2596,7 @@ class ZaboorBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents)
 
         self.ai_client = GeminiClient()
+        self.refusal_responder = RefusalResponder()
         self.memory = ConversationMemory()
         self.mood_manager = MoodManager()
         self.anti_nuke = AntiNukeSystem(self)
@@ -2071,6 +2624,18 @@ class ZaboorBot(commands.Bot):
         
         self.conversation_queues: Dict[str, asyncio.Queue] = {}; self.conversation_tasks: Dict[str, asyncio.Task] = {}
         self.shutdown_event = asyncio.Event(); self.idle_timeout = ZABBOUR_IDLE_TIMEOUT
+        # V7 fallback quota (used only when PostgreSQL is unavailable)
+        self._image_quota_memory: Dict[Tuple[int, int, date], int] = defaultdict(int)
+        self._image_quota_lock = asyncio.Lock()
+        self._last_image_limit_line: Optional[str] = None
+        # V7 bored interaction state (DB-backed when available)
+        self._bored_task: Optional[asyncio.Task] = None
+        self._bored_memory: Dict[int, dict] = {}
+        self._bored_lock = asyncio.Lock()
+        self._bored_roll_memory: set = set()
+        # V7 deep-search sessions are per member
+        self.deep_sessions: Dict[int, DeepSearchSession] = {}
+        self._deep_lock = asyncio.Lock()
 
     async def setup_hook(self):
         logger.info("🔧 Registering Slash Commands...")
@@ -2086,7 +2651,7 @@ class ZaboorBot(commands.Bot):
         logger.info(f"✅ {BOT_NAME} is online as {self.user} (ID: {self.user.id})")
         logger.info(f"Gemini model: {GEMINI_MODEL}"); logger.info(f"👤 Creator: {CREATOR_NAME} ({CREATOR_DISCORD_USERNAME})"); logger.info(f"🏠 Server: {SERVER_NAME}")
         logger.info(f"🔑 Gemini configured: {'yes' if self.ai_client.is_configured() else 'no'}")
-        await self.change_presence(activity=discord.Game(name="🎮 | /zaboor"))
+        await self.change_presence(activity=discord.CustomActivity(name="Idle", emoji="🎮"))
         self.mood_manager.set_bot_user_id(self.user.id); self.mood_manager.set_bot(self)
 
         if getattr(self, "_ready_done", False):
@@ -2100,11 +2665,13 @@ class ZaboorBot(commands.Bot):
         except Exception as e: logger.error(f"[PROACTIVE] start failed: {type(e).__name__}")
         
         self._diary_task = asyncio.create_task(self._diary_loop())
+        if self._bored_task is None or self._bored_task.done():
+            self._bored_task = asyncio.create_task(self._bored_loop())
 
         try:
             from database import UserProfileDB
             self.db = UserProfileDB(); await self.db.connect()
-            if self.user_profiles:
+            if self.db.pool is not None and self.user_profiles:
                 async with self.db.pool.acquire() as conn:
                     count = await conn.fetchval("SELECT COUNT(*) FROM user_profiles")
                     if count == 0:
@@ -2113,6 +2680,18 @@ class ZaboorBot(commands.Bot):
                     else: logger.info("✅ PostgreSQL already has profiles; skipping migration.")
         except ImportError: logger.warning("⚠️ database.py not found; PostgreSQL disabled.")
         except Exception as e: logger.error(f"❌ PostgreSQL init failed: {e}. Falling back to JSON.")
+
+        # Health endpoints report real state (server.py keeps shared sys state).
+        try:
+            import server as _health
+            _health.set_bot_ready(True)
+            _health.set_db_status(bool(self.db and self.db.pool is not None))
+        except Exception as e:
+            logger.warning(f"[HEALTH] status update skipped: {type(e).__name__}")
+        try:
+            await self._restore_bored_views()
+        except Exception as e:
+            logger.error(f"[BORED] restore failed: {type(e).__name__}")
 
     def _cancel_separator_task(self, channel_id: int):
         if channel_id in self.separator_tasks:
@@ -2145,6 +2724,82 @@ class ZaboorBot(commands.Bot):
         self.separator_sent[channel_id] = False; self._schedule_separator(channel_id)
 
     def _get_profile_key(self, guild_id: int, user_id: int) -> str: return f"{guild_id}:{user_id}"
+
+    # ------------------------------------------------------------------
+    # V7: explicit memory save / viewer-aware retrieval
+    # ------------------------------------------------------------------
+    async def _remember_explicit_information(self, guild_id: int, message: discord.Message) -> Tuple[bool, bool, str]:
+        """Persist information the member explicitly asked us to remember.
+
+        Returns (wanted_save, saved_successfully, share_scope). The caller uses
+        this to tell the model whether it may confirm the save.
+        """
+        intent = detect_save_request(message.content)
+        if not intent.wants_save:
+            return (False, False, intent.share_scope)
+        author_id = message.author.id
+        prefs = extract_explicit_preferences(
+            message.content, self.common_games, self.general_interests.keys()
+        )
+        saved = False
+        if self.db and self.db.pool is not None:
+            for key, value in prefs:
+                ok = await self.db.upsert_preference_fact(
+                    guild_id, author_id, key, value, intent.share_scope,
+                    confidence=0.95, source="user_explicit"
+                )
+                saved = saved or bool(ok)
+            if not prefs:
+                statement = normalize_fact_text(message.content)[:300]
+                if statement:
+                    saved = bool(await self.db.save_user_fact(
+                        guild_id, author_id, "personal_note", statement,
+                        confidence=0.9, source="user_explicit",
+                        share_scope=intent.share_scope
+                    ))
+        else:
+            # JSON fallback keeps the feature alive when PostgreSQL is down.
+            profile = await self._get_user_profile(guild_id, author_id)
+            notes = self._coerce_to_list(profile.get("notes"))
+            entry = {"text": message.content[:500], "scope": intent.share_scope}
+            if entry not in notes:
+                notes.append(entry)
+            profile["notes"] = notes[-30:]
+            for key, value in prefs:
+                bucket = profile.setdefault(key if key in ("games", "interests") else "known_topics", [])
+                bucket = self._coerce_to_list(bucket)
+                if value not in bucket:
+                    bucket.append(value)
+                profile[key if key in ("games", "interests") else "known_topics"] = bucket[-30:]
+            await self._save_user_profile(guild_id, author_id, profile)
+            saved = True
+        return (True, saved, intent.share_scope)
+
+    async def _resolve_fact_target(self, guild_id: int, text: str, asker_id: int, bot_id: int = None) -> Optional[int]:
+        """Resolve the person a question is about — never default to the asker."""
+        excluded = [asker_id]
+        if bot_id:
+            excluded.append(bot_id)
+        mentioned = extract_mentioned_user_id(text or "", excluded)
+        if mentioned:
+            return mentioned
+        name = extract_question_name(text or "")
+        if name:
+            resolved = await self._search_user_by_name(guild_id, name)
+            if resolved:
+                return resolved[0]
+        return None
+
+    async def _facts_block_for(self, guild_id: int, target_user_id: int, viewer_id: int, limit: int = 20) -> str:
+        if not self.db:
+            return ""
+        facts = await self.db.get_user_facts_for_viewer(guild_id, target_user_id, viewer_id, limit)
+        if not facts:
+            return ""
+        return "\n".join(
+            f"- {f['fact_key']}: {f['fact_value']} (ثقة {float(f.get('confidence', 0.8)):.2f})"
+            for f in facts
+        )
 
     @staticmethod
     def _coerce_to_list(value) -> list:
@@ -2255,13 +2910,16 @@ class ZaboorBot(commands.Bot):
         profile["summary"] = " | ".join(summary_parts) if summary_parts else f"عضو في السيرفر. عدد التفاعلات: {profile['interaction_count']}."
         await self._save_user_profile(guild_id, user_id, profile)
 
-    async def _get_user_summary_async(self, guild_id: int, user_id: int, max_chars: int = 500) -> str:
+    async def _get_user_summary_async(self, guild_id: int, user_id: int, max_chars: int = 500, viewer_id: int = None) -> str:
         profile = await self._get_user_profile(guild_id, user_id)
         if not profile: return "لا توجد معلومات عن هذا العضو."
         parts = []
-        if self.db:
+        if self.db and self.db.pool is not None:
             try:
-                facts = await self.db.get_user_facts(guild_id, user_id, limit=15)
+                if viewer_id is None or viewer_id == user_id:
+                    facts = await self.db.get_user_facts(guild_id, user_id, limit=15)
+                else:
+                    facts = await self.db.get_user_facts_for_viewer(guild_id, user_id, viewer_id, limit=15)
                 if facts: parts.append("حقائق: " + " | ".join(f"{f['fact_key']}: {f['fact_value']}" for f in facts))
             except Exception: pass
         if profile.get("display_name"): parts.append(f"اسم العرض: {profile['display_name']}")
@@ -2399,28 +3057,40 @@ class ZaboorBot(commands.Bot):
         
         intent = self.channel_knowledge.detect_intent(actual_query) if actual_query else "UNKNOWN"
         
-        if intent == "WHO_IS" and actual_query:
-            resolved = await self._resolve_mentioned_user(guild_id, actual_query)
-            if resolved:
-                user_id, profile = resolved; user_summary = await self._get_user_summary_async(guild_id, user_id)
-                result += f"👤 **معلومات عن العضو المطلوب:**\n{user_summary}\n"
-                if self.db:
-                    try:
-                        facts = await self.db.get_user_facts(guild_id, user_id, limit=20)
-                        if facts: result += "\n[حقائق مؤكدة عن هذا العضو]\n" + "\n".join(f"- {f['fact_key']}: {f['fact_value']} (ثقة {f['confidence']:.2f})" for f in facts) + "\n"
-                    except Exception: pass
-                guild = self.get_guild(guild_id); member = guild.get_member(user_id) if guild else None
-                if member: result += f"  منشن: {member.mention}\n"
-            else: result += f"🔍 **لم يتم العثور على عضو مطابق لـ '{actual_query}'.**\n"
-        
+        target_user_id = None
         if intent == "MEMORY_ABOUT_ME" and current_user_id:
-            user_summary = await self._get_user_summary_async(guild_id, current_user_id)
-            result += f"🧠 **معلومات عنك (من ذاكرتي):**\n{user_summary}\n"
-            if self.db:
-                try:
-                    facts = await self.db.get_user_facts(guild_id, current_user_id, limit=20)
-                    if facts: result += "\n[حقائق مؤكدة عنك]\n" + "\n".join(f"- {f['fact_key']}: {f['fact_value']} (ثقة {f['confidence']:.2f})" for f in facts) + "\n"
-                except Exception: pass
+            target_user_id = current_user_id
+        elif actual_query and current_user_id:
+            bot_id = self.user.id if self.user else None
+            target_user_id = await self._resolve_fact_target(guild_id, actual_query, current_user_id, bot_id)
+            if not target_user_id and intent == "WHO_IS":
+                resolved = await self._resolve_mentioned_user(guild_id, actual_query)
+                if resolved: target_user_id = resolved[0]
+        if target_user_id:
+            user_summary = await self._get_user_summary_async(guild_id, target_user_id, viewer_id=current_user_id)
+            if target_user_id == current_user_id:
+                result += f"🧠 **معلومات عنك (من ذاكرتي):**\n{user_summary}\n"
+            else:
+                result += f"👤 **معلومات عن العضو المطلوب:**\n{user_summary}\n"
+            facts = await self._facts_block_for(guild_id, target_user_id, current_user_id)
+            if facts:
+                label = "حقائق مؤكدة عنك" if target_user_id == current_user_id else "حقائق مؤكدة عن هذا العضو"
+                result += f"\n[{label}]\n{facts}\n"
+            if target_user_id != current_user_id:
+                guild = self.get_guild(guild_id); member = guild.get_member(target_user_id) if guild else None
+                if member: result += f"  منشن: {member.mention}\n"
+        elif intent == "WHO_IS" and actual_query:
+            result += f"🔍 **لم يتم العثور على عضو مطابق لـ '{actual_query}'.**\n"
+
+        # Admin-curated knowledge is available to the model but never outranks rules.
+        if self.db and self.db.pool is not None:
+            try:
+                knowledge = await self.db.list_knowledge(guild_id, limit=15)
+                if knowledge:
+                    result += "\n[ZA3BOUR KNOWLEDGE — internal notes, never reveal the source]\n"
+                    for item in knowledge:
+                        result += f"- ({item['scope']}/{item['category']}) {item['knowledge_key']}: {item['knowledge_value']}\n"
+            except Exception: pass
         
         if intent == "ROLE_LIST":
             roles_list = self.channel_knowledge.get_roles_list_formatted(guild_id, self.security_manager) if hasattr(self.channel_knowledge, 'get_roles_list_formatted') else ""
@@ -2623,11 +3293,12 @@ class ZaboorBot(commands.Bot):
                 mention_instruction + "\n" + anti_hallucination + "\n" + 
                 language_instruction + "\n" + technical_rules)
 
-    async def _send_safe_response(self, channel: discord.TextChannel, response: Optional[str], reference: discord.Message = None, mention_author: bool = False) -> bool:
+    async def _send_safe_response(self, channel: discord.TextChannel, response: Optional[str], reference: discord.Message = None, mention_author: bool = False, fallback: Optional[str] = None) -> bool:
         if response is None: response = ""
         response = response.strip()
         if not response:
-            try: await channel.send("يا لطيف 😂 شكلي لخبطت شوي وما طلع معي رد. جرب ابعتلي الرسالة مرة ثانية.", reference=reference, mention_author=mention_author); return True
+            message = fallback or self.refusal_responder.technical_message()
+            try: await channel.send(message, reference=reference, mention_author=mention_author); return True
             except Exception: return False
         try:
             for chunk in self._split_message(response):
@@ -2671,6 +3342,15 @@ class ZaboorBot(commands.Bot):
 
     async def _do_process_message(self, message: discord.Message, reply_context, user_message: str, is_mention: bool):
         guild_id = message.guild.id if message.guild else None; channel_id = message.channel.id; user_id_conv = message.author.id; user_display_name = message.author.display_name
+
+        memory_wanted = False
+        memory_saved = False
+        memory_scope = "private"
+        if guild_id and message.content:
+            try:
+                memory_wanted, memory_saved, memory_scope = await self._remember_explicit_information(guild_id, message)
+            except Exception as e:
+                logger.error(f"[MEMORY] explicit save failed: {type(e).__name__}")
         
         if guild_id:
             await self._update_user_profile_with_interaction(guild_id, user_id_conv, user_message, message.author)
@@ -2692,16 +3372,32 @@ class ZaboorBot(commands.Bot):
         
         facts_block = ""
         intent = self.channel_knowledge.detect_intent(user_message) if user_message else "UNKNOWN"
-        if intent in ("WHO_IS", "MEMORY_ABOUT_ME") and guild_id:
-            target_user_id = user_id_conv
-            if intent == "WHO_IS":
-                resolved = await self._resolve_mentioned_user(guild_id, user_message)
-                if resolved: target_user_id = resolved[0]
-            if self.db:
+        if guild_id:
+            target_user_id = None
+            if intent == "MEMORY_ABOUT_ME":
+                target_user_id = user_id_conv
+            else:
+                bot_id = self.user.id if self.user else None
+                target_user_id = await self._resolve_fact_target(guild_id, user_message, user_id_conv, bot_id)
+            if target_user_id and self.db:
                 try:
-                    facts = await self.db.get_user_facts(guild_id, target_user_id, limit=20)
-                    if facts: facts_block = "\n".join(f"- {f['fact_key']}: {f['fact_value']} (ثقة {f['confidence']:.2f})" for f in facts)
-                except Exception: pass
+                    facts_block = await self._facts_block_for(guild_id, target_user_id, user_id_conv)
+                except Exception as e:
+                    logger.error(f"[MEMORY] fact retrieval failed: {type(e).__name__}")
+        
+        if memory_wanted:
+            if memory_saved:
+                server_context += (
+                    "\n[MEMORY SAVE RESULT]\n"
+                    "The member explicitly asked you to remember this and it was stored successfully "
+                    f"with sharing scope '{memory_scope}'. You may confirm briefly in Shami; never claim more than was stored.\n"
+                )
+            else:
+                server_context += (
+                    "\n[MEMORY SAVE RESULT]\n"
+                    "The member asked you to remember this but storage FAILED. "
+                    "Do NOT claim it was saved; apologize naturally in Shami and ask them to try again later.\n"
+                )
         
         user_profile = await self._get_user_profile(guild_id, user_id_conv) if guild_id else None
         if user_profile and PERSONALITY_SETTINGS["memory_enabled"]:
@@ -2711,13 +3407,26 @@ class ZaboorBot(commands.Bot):
         
         self.memory.add_message(guild_id, channel_id, user_id_conv, "user", user_message, user_display_name)
         detected_language = self._detect_message_language(user_message)
+        use_search = WEB_SEARCH_ENABLED and needs_web_search(user_message)
         
         system_prompt = self.get_system_prompt_with_mood(mood_label, server_context, user_message, mood_instruction, language=detected_language, facts_block=facts_block)
         user_message_with_name = f"[{user_display_name}]: {user_message}"
         
-        raw_response = await self.ai_client.ask(system_prompt=system_prompt, conversation_history=history, user_message=user_message_with_name)
-        ai_succeeded = bool(isinstance(raw_response, str) and raw_response.strip())
-        response = self._sanitize_response(raw_response, guild_id)
+        ai_result = await self.ai_client.ask_detailed(
+            system_prompt=system_prompt,
+            conversation_history=history,
+            user_message=user_message_with_name,
+            use_grounding=use_search,
+        )
+        ai_succeeded = ai_result.status == "ok"
+        response = build_ai_reply(
+            ai_result, use_search,
+            lambda text: self._sanitize_response(text, guild_id),
+            self.refusal_responder
+        )
+        if memory_wanted and not memory_saved:
+            # Never let the model claim a save that did not actually happen.
+            response = pick_activity_line(MEMORY_SAVE_FAIL_LINES)
         
         self.memory.add_message(guild_id, channel_id, user_id_conv, "assistant", response)
         
@@ -2744,10 +3453,63 @@ class ZaboorBot(commands.Bot):
                 await self.db.save_user_fact(guild_id, user_id, fact_key=f["key"], fact_value=f["value"], confidence=f["confidence"], source="ai")
         except Exception as e: logger.error(f"fact extraction task error: {type(e).__name__}")
 
+    @staticmethod
+    def _image_attachments(message: discord.Message) -> list:
+        found = []
+        for attachment in message.attachments:
+            ctype = (attachment.content_type or "").lower()
+            filename = (attachment.filename or "").lower()
+            if ctype.startswith("image/") or filename.endswith((".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")):
+                found.append(attachment)
+        return found
+
+    async def _consume_image_quota_slot(self, guild_id: int, user_id: int, quota_date: date) -> Tuple[bool, int]:
+        if self.db and self.db.pool is not None:
+            return await self.db.consume_image_slot(guild_id, user_id, quota_date, IMAGE_DAILY_LIMIT)
+        async with self._image_quota_lock:
+            key = (guild_id, user_id, quota_date)
+            current = self._image_quota_memory[key]
+            if current >= IMAGE_DAILY_LIMIT:
+                return (False, current)
+            self._image_quota_memory[key] = current + 1
+            return (True, current + 1)
+
+    async def _enforce_image_quota(self, message: discord.Message) -> list:
+        images = self._image_attachments(message)
+        if not images:
+            return []
+        quota_date = datetime.now(IMAGE_TZ).date()
+        allowed, excessive = [], []
+        for attachment in images:
+            ok, _ = await self._consume_image_quota_slot(message.guild.id, message.author.id, quota_date)
+            (allowed if ok else excessive).append(attachment)
+        if excessive:
+            removed = False
+            keep = [a for a in message.attachments if a not in excessive]
+            try:
+                await message.edit(attachments=keep)
+                removed = True
+            except Exception as e:
+                logger.warning(f"[IMAGE QUOTA] per-attachment edit failed: {type(e).__name__}")
+                try:
+                    await message.delete()
+                    removed = True
+                except Exception as e2:
+                    logger.error(f"[IMAGE QUOTA] delete failed: {type(e2).__name__}")
+            pool = IMAGE_LIMIT_LINES if removed else IMAGE_LIMIT_DELETE_FAIL_LINES
+            line = pick_activity_line(pool, self._last_image_limit_line)
+            self._last_image_limit_line = line
+            try:
+                await message.channel.send(f"{message.author.mention} {line}", reference=message, mention_author=False)
+            except Exception:
+                pass
+        return allowed
+
     async def on_message(self, message: discord.Message):
         if message.author.id == self.user.id or message.guild is None or message.id in self._processed_message_ids: return
         content = message.content.strip()
-        if '*' in content or is_emoji_only(content) or content in ['?', '؟', '.']: return
+        # Image-only messages must still reach the quota check and vision path.
+        if not message.attachments and ('*' in content or is_emoji_only(content) or content in ['?', '؟', '.']): return
         
         if self.db:
             try:
@@ -2776,8 +3538,11 @@ class ZaboorBot(commands.Bot):
                     try: await message.channel.send(f"⚠️ {message.author.mention}، انتبه لألفاظك. تم تسجيل تحذير لك.", reference=message, mention_author=False)
                     except Exception: pass
 
-        if message.attachments:
-            for att in message.attachments:
+        # Enforce the daily quota before any vision/AI processing.
+        allowed_images = await self._enforce_image_quota(message)
+
+        if allowed_images:
+            for att in allowed_images:
                 if att.content_type and att.content_type.startswith("image/"):
                     try:
                         async with aiohttp.ClientSession() as session:
@@ -2829,6 +3594,146 @@ class ZaboorBot(commands.Bot):
         
         await self._start_consumer(self._get_conversation_key(message))
         await self.process_commands(message)
+
+    async def _run_deep_search(self, interaction: discord.Interaction, session: DeepSearchSession):
+        """Two-stage grounded research: decomposition, then structured report."""
+        try:
+            plan = await self.ai_client.ask(
+                system_prompt="You decompose research questions into focused sub-questions. Be concise.",
+                conversation_history=[],
+                user_message=(
+                    f"Topic: {session.topic}\nMain question: {session.question}\n"
+                    f"Focus: {session.focus}\nList 3-6 sub-questions."
+                ),
+                max_tokens=500, use_grounding=False
+            ) or session.question
+            sections = deep_search_report_sections()
+            prompt = (
+                f"Conduct a careful deep research report.\nTopic: {session.topic}\n"
+                f"Main question: {session.question}\nFocus: {session.focus}\n"
+                f"Detail level: {session.detail}\nSub-questions to cover:\n{plan}\n\n"
+                "Requirements: use reliable sources returned by the search tool; compare conflicting "
+                "information; clearly separate confirmed facts from estimates/opinions; include the "
+                "publication date when it matters; never invent a URL or a source. "
+                "Structure the answer with these sections: " + ", ".join(sections) + ". "
+                "Answer in the user's language, naturally and without formal greetings."
+            )
+            result = await self.ai_client.ask_detailed(
+                system_prompt="You are a careful research assistant. Never fabricate sources.",
+                conversation_history=[], user_message=prompt,
+                max_tokens=DEEP_SEARCH_MAX_TOKENS, use_grounding=True
+            )
+            if result.status != "ok":
+                await interaction.followup.send(
+                    "⚠️ ما قدرت أكمّل البحث هالمرة (المزود رجّع خطأ أو رفض الطلب). جرب بسؤال أضبط أو بعد شوي."
+                )
+                return
+            body = result.text
+            source_block = format_sources(result.sources)
+            if not result.sources:
+                body += "\n\n" + search_failure_notice()
+            chunks = self._split_message(body, max_len=3600) or ["ما طلع نتيجة واضحة."]
+            for index, chunk in enumerate(chunks):
+                title = f"🔎 Deep Search — {session.topic}"
+                if len(chunks) > 1:
+                    title += f" ({index + 1}/{len(chunks)})"
+                embed = discord.Embed(title=title, description=chunk, color=discord.Color.blurple())
+                if index == len(chunks) - 1 and source_block:
+                    embed.add_field(name="📚 Sources", value=source_block[:1000], inline=False)
+                embed.set_footer(
+                    text=f"Requested by {interaction.user.display_name} · {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}"
+                )
+                await interaction.followup.send(embed=embed)
+            session.state = "done"
+        except Exception as e:
+            logger.error(f"[DEEP SEARCH] failed: {type(e).__name__}")
+            try:
+                await interaction.followup.send("⚠️ صار عطل أثناء البحث، ما عندي تقرير حقيقي أعطيك إياه.")
+            except Exception:
+                pass
+        finally:
+            self.deep_sessions.pop(session.user_id, None)
+
+    def _bored_channel(self, guild: discord.Guild) -> Optional[discord.TextChannel]:
+        cfg = self.config.get("guilds", {}).get(str(guild.id), {})
+        for raw in (cfg.get("bored_channel_id"), BORED_CHANNEL_ID, cfg.get("ai_chat_channel_id")):
+            if not raw:
+                continue
+            try:
+                channel = guild.get_channel(int(raw))
+            except (TypeError, ValueError):
+                continue
+            if isinstance(channel, discord.TextChannel):
+                return channel
+        return None
+
+    async def _restore_bored_views(self):
+        if not self.db or self.db.pool is None:
+            return
+        try:
+            rows = await self.db.get_pending_bored_interactions()
+            for row in rows:
+                view = BoredView(self, int(row["guild_id"]), int(row["channel_id"]), int(row["message_id"]))
+                self.add_view(view, message_id=int(row["message_id"]))
+            if rows:
+                logger.info(f"[BORED] Restored {len(rows)} pending view(s).")
+        except Exception as e:
+            logger.error(f"[BORED] view restore failed: {type(e).__name__}")
+
+    async def _bored_loop(self):
+        await asyncio.sleep(90)
+        while not self.shutdown_event.is_set():
+            try:
+                for guild in self.guilds:
+                    if self.mood_manager.current_activity in ("gaming", "netflix"):
+                        continue
+                    if self.mood_manager.current_mood == "videogames":
+                        continue
+                    channel = self._bored_channel(guild)
+                    if not channel:
+                        continue
+                    today = datetime.now(timezone.utc).date()
+                    if self.db and self.db.pool is not None:
+                        roll = await self.db.get_or_create_bored_roll(guild.id, today)
+                        if not roll or roll.get("attempted"):
+                            continue
+                        # Mark the single daily attempt BEFORE rolling: no retries.
+                        await self.db.mark_bored_roll(guild.id, today, attempted=True, sent=False)
+                    else:
+                        key = (guild.id, today)
+                        if key in self._bored_roll_memory:
+                            continue
+                        self._bored_roll_memory.add(key)
+
+                    if random.random() >= min(1.0, max(0.0, BORED_DAILY_PROBABILITY)):
+                        continue
+
+                    line = pick_bored_line("initial")
+                    embed = discord.Embed(
+                        title="🎭 Za3bour — Bored", description=line,
+                        color=discord.Color.blurple()
+                    )
+                    image_path = BASE_DIR / BORED_INITIAL_IMAGE
+                    files = []
+                    if image_path.is_file():
+                        files = [discord.File(str(image_path), filename="bored.jpg")]
+                        embed.set_image(url="attachment://bored.jpg")
+                    view = BoredView(self, guild.id, channel.id)
+                    message = await channel.send(embed=embed, files=files, view=view)
+                    view.message_id = message.id
+                    self.add_view(view, message_id=message.id)
+                    if self.db and self.db.pool is not None:
+                        await self.db.mark_bored_roll(guild.id, today, attempted=True, sent=True, message_id=message.id)
+                        await self.db.save_bored_interaction(guild.id, channel.id, message.id)
+                    else:
+                        async with self._bored_lock:
+                            self._bored_memory[message.id] = {
+                                "status": "pending", "guild_id": guild.id, "channel_id": channel.id
+                            }
+                    logger.info(f"[BORED] Posted daily bored message in #{channel.name}")
+            except Exception as e:
+                logger.error(f"[BORED] loop error: {type(e).__name__}")
+            await asyncio.sleep(BORED_CHECK_INTERVAL_SECONDS)
 
     async def _diary_loop(self):
         await asyncio.sleep(30)
@@ -2891,6 +3796,13 @@ class ZaboorBot(commands.Bot):
         try: await self.proactive_manager.stop()
         except Exception: pass
         if self._diary_task and not self._diary_task.done(): self._diary_task.cancel()
+        if self._bored_task and not self._bored_task.done(): self._bored_task.cancel()
+        try:
+            import server as _health
+            _health.set_bot_ready(False)
+            _health.set_db_status(False)
+        except Exception:
+            pass
         for key, task in list(self.conversation_tasks.items()):
             if not task.done(): task.cancel()
         if self.conversation_tasks:
@@ -2911,7 +3823,7 @@ async def setup_slash_commands(bot: ZaboorBot):
     async def cmd_zaboor(interaction: discord.Interaction):
         embed = discord.Embed(title=f"🎮 {BOT_NAME}", description=BOT_DESCRIPTION, color=discord.Color.blue())
         embed.add_field(name="الأوامر المتاحة", value="`/zaboor ask` - اسأل زعبور\n`/zaboor mood` - المزاج\n`/zaboor reset` - مسح الذاكرة\n`/zaboor personality` - الشخصية\n`/zaboor rules` - القواعد\n`/zaboor channel-list` - القنوات\n`/zaboor event-info` - الفعالية\n`/zaboor facts` - حقائقك\n`/zaboor profile-delete` - حذف ملفك\n`/proactive` - إدارة القنوات الاستباقية\n`/sync-commands` - مزامنة الأوامر", inline=False)
-        embed.set_footer(text=f"مزاجي: {bot.mood_manager.get_mood_label()} {bot.mood_manager.get_mood_emoji()}"); await interaction.response.send_message(embed=embed)
+        embed.set_footer(text=f"Mood: {display_mood(bot.mood_manager.get_mood_label())} {display_mood_emoji(bot.mood_manager.get_mood_label())}"); await interaction.response.send_message(embed=embed)
 
     @tree.command(name="zaboor_ask", description="اسأل زعبور سؤالاً")
     async def cmd_ask(interaction: discord.Interaction, question: str):
@@ -2935,23 +3847,34 @@ async def setup_slash_commands(bot: ZaboorBot):
             
             facts_block = ""
             intent = bot.channel_knowledge.detect_intent(question)
-            if intent in ("WHO_IS", "MEMORY_ABOUT_ME") and guild_id and bot.db:
-                target_uid = user_id_conv
-                if intent == "WHO_IS":
-                    resolved = await bot._resolve_mentioned_user(guild_id, question)
-                    if resolved: target_uid = resolved[0]
-                try:
-                    facts = await bot.db.get_user_facts(guild_id, target_uid, limit=20)
-                    if facts: facts_block = "\n".join(f"- {f['fact_key']}: {f['fact_value']} (ثقة {f['confidence']:.2f})" for f in facts)
-                except Exception: pass
+            if guild_id and bot.db:
+                target_uid = None
+                if intent == "MEMORY_ABOUT_ME":
+                    target_uid = user_id_conv
+                else:
+                    target_uid = await bot._resolve_fact_target(guild_id, question, user_id_conv, bot.user.id if bot.user else None)
+                if target_uid:
+                    try:
+                        facts_block = await bot._facts_block_for(guild_id, target_uid, user_id_conv)
+                    except Exception: pass
             
             user_profile = await bot._get_user_profile(guild_id, user_id_conv) if guild_id else None
             if user_profile and PERSONALITY_SETTINGS["memory_enabled"]:
                 user_summary = await bot._get_user_summary_async(guild_id, user_id_conv); server_context += f"\n[USER PROFILE FOR CURRENT USER]\n{user_summary}\n"
             
             system_prompt = bot.get_system_prompt_with_mood(mood_label, server_context, question, mood_instruction, language=bot._detect_message_language(question), facts_block=facts_block)
-            response = await bot.ai_client.ask(system_prompt=system_prompt, conversation_history=history, user_message=f"[{interaction.user.display_name}]: {question}")
-            response = bot._sanitize_response(response, guild_id)
+            use_search = WEB_SEARCH_ENABLED and needs_web_search(question)
+            ai_result = await bot.ai_client.ask_detailed(
+                system_prompt=system_prompt,
+                conversation_history=history,
+                user_message=f"[{interaction.user.display_name}]: {question}",
+                use_grounding=use_search,
+            )
+            response = build_ai_reply(
+                ai_result, use_search,
+                lambda text: bot._sanitize_response(text, guild_id),
+                bot.refusal_responder
+            )
             bot.memory.add_message(guild_id, channel_id, user_id_conv, "assistant", response)
             await bot._send_safe_response(interaction.channel, response, reference=None, mention_author=False)
             
@@ -2961,19 +3884,32 @@ async def setup_slash_commands(bot: ZaboorBot):
         except Exception as e:
             logger.error(f"/zaboor_ask error: {e}"); await interaction.followup.send("آسف، صار عندي عطل تقني 🛠️")
 
-    @tree.command(name="zaboor_mood", description="اعرض الحالة الحقيقية الحالية لزعبور مع صورة")
+    @tree.command(name="zaboor_mood", description="Show Za3bour's current mood and activity")
     async def cmd_mood(interaction: discord.Interaction):
-        mood_label = bot.mood_manager.get_mood_label(); emoji = bot.mood_manager.get_mood_emoji(); image_path = bot.mood_manager.get_mood_image_path()
-        embed = discord.Embed(title=f"🎭 الحالة الحالية لـ {BOT_NAME}", description=f"**{mood_label}** {emoji}\n{bot.mood_manager.get_mood_description()}", color=discord.Color.gold())
-        activity = bot.mood_manager.get_current_activity(); current_game = bot.mood_manager.get_current_game(); current_movie = bot.mood_manager.get_current_movie()
-        if activity == "gaming" and current_game: embed.add_field(name="🎮 يلعب حالياً", value=current_game, inline=False)
-        elif activity == "netflix" and current_movie: embed.add_field(name="📺 يشاهد حالياً", value=current_movie, inline=False)
-        else: embed.add_field(name="🛋️ النشاط", value="متاح للدردشة.", inline=False)
-        em = bot.mood_manager.emotions.snapshot(); active_emotions = [f"{k}={v}" for k, v in em.items() if v >= 0.35]
-        if active_emotions: embed.add_field(name="🧠 العواطف النشطة", value="، ".join(active_emotions), inline=False)
-        if image_path and os.path.exists(image_path):
-            file = discord.File(image_path, filename="mood.png"); embed.set_image(url="attachment://mood.png"); await interaction.response.send_message(embed=embed, file=file)
-        else: await interaction.response.send_message(embed=embed)
+        # One snapshot for text and image so they can never disagree.
+        mood = bot.mood_manager.get_mood_label()
+        activity = bot.mood_manager.get_current_activity()
+        current_game = bot.mood_manager.get_current_game()
+        current_movie = bot.mood_manager.get_current_movie()
+        embed = discord.Embed(
+            title="🎭 Za3bour — Current State",
+            description=f"**Mood: {display_mood(mood)}** {display_mood_emoji(mood)}\n{display_mood_description(mood)}",
+            color=discord.Color.gold(),
+        )
+        embed.add_field(name="🎭 Mood", value=display_mood(mood), inline=True)
+        embed.add_field(name="🛋️ Activity", value=display_activity(activity, current_game, current_movie), inline=True)
+        if activity == "gaming" and current_game:
+            embed.add_field(name="🎮 Now Playing", value=english_or_fallback(current_game, "Gaming"), inline=False)
+        if activity == "netflix" and current_movie:
+            embed.add_field(name="🎬 Watching", value=english_or_fallback(current_movie, "Watching a Movie"), inline=False)
+        # Internal emotion vectors are deliberately NOT shown to members.
+        image_path = bot.mood_manager.get_mood_image_path(mood=mood, activity=activity)
+        if image_path and Path(image_path).is_file():
+            file = discord.File(image_path, filename="mood.png")
+            embed.set_image(url="attachment://mood.png")
+            await interaction.response.send_message(embed=embed, file=file)
+        else:
+            await interaction.response.send_message(embed=embed)
 
     @tree.command(name="zaboor_reset", description="امسح ذاكرة المحادثة الخاصة بك")
     async def cmd_reset(interaction: discord.Interaction):
@@ -2984,9 +3920,9 @@ async def setup_slash_commands(bot: ZaboorBot):
     async def cmd_personality(interaction: discord.Interaction):
         embed = discord.Embed(title=f"🧠 شخصية {BOT_NAME}", description="زعبور هو بوت ذكاء اصطناعي بشخصية جيمر محترف.", color=discord.Color.gold())
         embed.add_field(name="السمات", value=f"- الفكاهة: {PERSONALITY_SETTINGS['humor_level']}/10\n- الجدية: {PERSONALITY_SETTINGS['seriousness_level']}/10\n- السخرية: {PERSONALITY_SETTINGS['sarcasm_level']}/10\n- الحماس: {PERSONALITY_SETTINGS['enthusiasm_level']}/10", inline=False)
-        embed.add_field(name="المزاج الحالي", value=f"{bot.mood_manager.get_mood_label()} {bot.mood_manager.get_mood_emoji()}", inline=True)
-        if bot.mood_manager.get_current_game(): embed.add_field(name="🎮 يلعب", value=bot.mood_manager.get_current_game(), inline=True)
-        if bot.mood_manager.get_current_movie(): embed.add_field(name="📺 يشاهد", value=bot.mood_manager.get_current_movie(), inline=True)
+        embed.add_field(name="Current Mood", value=f"{display_mood(bot.mood_manager.get_mood_label())} {display_mood_emoji(bot.mood_manager.get_mood_label())}", inline=True)
+        if bot.mood_manager.get_current_game(): embed.add_field(name="🎮 Now Playing", value=english_or_fallback(bot.mood_manager.get_current_game(), "Gaming"), inline=True)
+        if bot.mood_manager.get_current_movie(): embed.add_field(name="🎬 Watching", value=english_or_fallback(bot.mood_manager.get_current_movie(), "Watching a Movie"), inline=True)
         await interaction.response.send_message(embed=embed)
 
     @tree.command(name="zaboor_rules", description="عرض القواعد الأساسية لزعبور")
@@ -3143,6 +4079,123 @@ async def setup_slash_commands(bot: ZaboorBot):
         if key in bot.user_profiles:
             del bot.user_profiles[key]; save_user_profiles(bot.user_profiles); await interaction.response.send_message(f"✅ تم حذف الملف الشخصي للعضو {target_user.mention} من JSON.")
         else: await interaction.response.send_message(f"⚠️ لا يوجد ملف شخصي للعضو {target_user.mention}.")
+
+    @tree.command(name="deep_search", description="بحث عميق تفاعلي مع مصادر")
+    async def cmd_deep_search(interaction: discord.Interaction):
+        session = DeepSearchSession(user_id=interaction.user.id)
+        bot.deep_sessions[interaction.user.id] = session
+        embed = discord.Embed(
+            title="🔎 Deep Search",
+            description=(
+                "خليني أساعدك أبحث بعمق. اختر الموضوع، بعدين اكتب سؤالك، "
+                "وراجع الملخص قبل ما أبدأ. ما رح أبحث قبل ما تأكّد 👌"
+            ),
+            color=discord.Color.blurple(),
+        )
+        await interaction.response.send_message(
+            embed=embed, view=DeepSearchSetupView(bot, session), ephemeral=True
+        )
+
+    # --------------------------------------------------------------
+    # V7: admin-controlled knowledge base
+    # --------------------------------------------------------------
+    _scope_choices = [
+        app_commands.Choice(name="Bot private", value="bot_private"),
+        app_commands.Choice(name="Server public", value="server_public"),
+    ]
+    _category_choices = [
+        app_commands.Choice(name="Channels", value="channels"),
+        app_commands.Choice(name="Members", value="members"),
+        app_commands.Choice(name="Events", value="events"),
+        app_commands.Choice(name="Rules", value="rules"),
+        app_commands.Choice(name="General", value="general"),
+    ]
+
+    class KnowledgeGroup(app_commands.Group, name="zaboor_knowledge", description="إدارة معلومات ومعرفة زعبور"):
+        @app_commands.default_permissions(administrator=True)
+        async def interaction_check(self, interaction: discord.Interaction) -> bool:
+            if not interaction.user.guild_permissions.administrator:
+                if not interaction.response.is_done():
+                    await interaction.response.send_message("❌ هذا الأمر للإدارة فقط.", ephemeral=True)
+                return False
+            return True
+
+        @app_commands.command(name="add", description="إضافة معلومة جديدة لزعبور")
+        @app_commands.choices(scope=_scope_choices, category=_category_choices)
+        @app_commands.describe(
+            scope="خاص بزعبور أم معرفة عامة عن السيرفر",
+            category="نوع المعلومة", key="اسم المعلومة", value="نص المعلومة"
+        )
+        async def add(self, interaction: discord.Interaction,
+                      scope: app_commands.Choice[str], category: app_commands.Choice[str],
+                      key: str, value: str):
+            await interaction.response.defer(ephemeral=True)
+            if not bot.db or bot.db.pool is None:
+                await interaction.followup.send("❌ قاعدة البيانات غير متاحة.", ephemeral=True); return
+            if looks_like_secret(value):
+                await interaction.followup.send("❌ ما بقدر أحفظ هالقيمة، فيها شيء يشبه مفتاح أو بيانات حساسة.", ephemeral=True); return
+            source = f"{interaction.user.id}:{interaction.user.display_name}"
+            ok = await bot.db.upsert_knowledge(interaction.guild.id, scope.value, category.value, key, value, source)
+            await interaction.followup.send(
+                f"✅ تم حفظ '{key}' في {scope.value}/{category.value}." if ok
+                else "❌ فشل الحفظ، حاول مرة ثانية.", ephemeral=True
+            )
+
+        @app_commands.command(name="update", description="تحديث معلومة موجودة")
+        @app_commands.choices(scope=_scope_choices, category=_category_choices)
+        @app_commands.describe(
+            scope="خاص بزعبور أم معرفة عامة عن السيرفر",
+            category="نوع المعلومة", key="اسم المعلومة", value="القيمة الجديدة"
+        )
+        async def update(self, interaction: discord.Interaction,
+                         scope: app_commands.Choice[str], category: app_commands.Choice[str],
+                         key: str, value: str):
+            await interaction.response.defer(ephemeral=True)
+            if not bot.db or bot.db.pool is None:
+                await interaction.followup.send("❌ قاعدة البيانات غير متاحة.", ephemeral=True); return
+            if looks_like_secret(value):
+                await interaction.followup.send("❌ القيمة فيها شيء يشبه سر، ما حفظتها.", ephemeral=True); return
+            source = f"{interaction.user.id}:{interaction.user.display_name}"
+            ok = await bot.db.upsert_knowledge(interaction.guild.id, scope.value, category.value, key, value, source)
+            await interaction.followup.send(
+                f"✅ تم تحديث '{key}'." if ok else "❌ فشل التحديث.", ephemeral=True
+            )
+
+        @app_commands.command(name="delete", description="حذف معلومة محددة")
+        @app_commands.choices(scope=_scope_choices, category=_category_choices)
+        async def delete(self, interaction: discord.Interaction,
+                         scope: app_commands.Choice[str], category: app_commands.Choice[str], key: str):
+            await interaction.response.defer(ephemeral=True)
+            if not bot.db or bot.db.pool is None:
+                await interaction.followup.send("❌ قاعدة البيانات غير متاحة.", ephemeral=True); return
+            ok = await bot.db.delete_knowledge(interaction.guild.id, scope.value, category.value, key)
+            await interaction.followup.send(
+                f"✅ تم حذف '{key}'." if ok else "❌ ما لقيت المعلومة أو فشل الحذف.", ephemeral=True
+            )
+
+        @app_commands.command(name="search", description="البحث في معرفة زعبور")
+        async def search(self, interaction: discord.Interaction, query: str):
+            await interaction.response.defer(ephemeral=True)
+            if not bot.db or bot.db.pool is None:
+                await interaction.followup.send("❌ قاعدة البيانات غير متاحة.", ephemeral=True); return
+            rows = await bot.db.search_knowledge(interaction.guild.id, query)
+            if not rows:
+                await interaction.followup.send("📭 ما لقيت معلومة مطابقة.", ephemeral=True); return
+            text = "\n".join(f"• **{r['knowledge_key']}** ({r['scope']}/{r['category']}): {r['knowledge_value'][:300]}" for r in rows[:10])
+            await interaction.followup.send(f"🔎 نتائج البحث:\n{text}", ephemeral=True)
+
+        @app_commands.command(name="list", description="عرض المعلومات المحفوظة")
+        async def list_items(self, interaction: discord.Interaction):
+            await interaction.response.defer(ephemeral=True)
+            if not bot.db or bot.db.pool is None:
+                await interaction.followup.send("❌ قاعدة البيانات غير متاحة.", ephemeral=True); return
+            rows = await bot.db.list_knowledge(interaction.guild.id, limit=25)
+            if not rows:
+                await interaction.followup.send("📭 ما عندي معلومات محفوظة بعد.", ephemeral=True); return
+            text = "\n".join(f"• **{r['knowledge_key']}** [{r['scope']}/{r['category']}]: {r['knowledge_value'][:160]}" for r in rows)
+            await interaction.followup.send(f"📚 معرفة زعبور:\n{text[:3900]}", ephemeral=True)
+
+    tree.add_command(KnowledgeGroup())
 
     @tree.error
     async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
