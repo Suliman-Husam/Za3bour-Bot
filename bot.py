@@ -88,6 +88,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GEMINI_ENABLE_GROUNDING = os.getenv("GEMINI_ENABLE_GROUNDING", "true").lower() in ("1", "true", "yes")
 GEMINI_REQUEST_TIMEOUT = int(os.getenv("GEMINI_REQUEST_TIMEOUT", "60"))
+GEMINI_RATE_LIMIT_COOLDOWN = int(os.getenv("GEMINI_RATE_LIMIT_COOLDOWN", "120"))
 
 # Concurrent Processing Settings
 ZABBOUR_QUEUE_SIZE = int(os.getenv("ZABBOUR_QUEUE_SIZE", "50"))
@@ -158,6 +159,12 @@ MEMORY_SAVE_FAIL_LINES = (
     "يا زلمة، كلامك وصلني بس الذاكرة تعثرت شوي 😅 جربها معي بعد دقيقة",
     "حفظت المعلومة عندي؟ لا، صار عطل بالتخزين 😔 ما بدي أكذب عليك",
     "الذاكرة رفضت تكتب هالمرة 😭 رجّعلي المعلومة بعد شوي",
+)
+
+QUOTA_LINES = (
+    "يا هلا، دماغي عند المزود طلعوا برّه الرصاص هاللحظة 😅 خليني أارتاح شوي وجرب بعد دقيقتين",
+    "الطابور عند مزود الذكاء ممتلئ اليوم 😔 ما بدي أختار عليك كلام من عندي، جرب بعد شوي",
+    "يالطيف، الـ API قال «خلاص» 😂 رجّعلي رسالتك بعد ما يهدى الحال",
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -1679,6 +1686,8 @@ def build_ai_reply(ai_result: AIResponse, use_search: bool, sanitize_fn, respond
         return responder.refusal_message()
     if ai_result.status == "error":
         return responder.technical_message()
+    if ai_result.status == "quota":
+        return pick_activity_line(QUOTA_LINES)
     response = sanitize_fn(ai_result.text) if sanitize_fn else (ai_result.text or "")
     source_block = format_sources(ai_result.sources)
     if source_block:
@@ -1699,6 +1708,7 @@ class GeminiClient:
     def __init__(self):
         self.api_key = GEMINI_API_KEY; self.model = GEMINI_MODEL; self.enable_grounding = GEMINI_ENABLE_GROUNDING
         self._client = None; self._ready = False
+        self._cooldown_until = 0.0
         if _GENAI_AVAILABLE and self.api_key:
             try:
                 self._client = genai.Client(api_key=self.api_key); self._ready = True
@@ -1707,6 +1717,18 @@ class GeminiClient:
         else: logger.error("❌ Gemini SDK غير مثبت أو API KEY مفقود.")
 
     def is_configured(self) -> bool: return self._ready
+
+    def is_rate_limited(self) -> bool:
+        return time.time() < getattr(self, "_cooldown_until", 0.0)
+
+    @staticmethod
+    def _is_quota_error(exception: Exception) -> bool:
+        text = f"{type(exception).__name__} {exception}".lower()
+        return "429" in text or "resource_exhausted" in text or "quota" in text
+
+    def _enter_cooldown(self):
+        self._cooldown_until = time.time() + GEMINI_RATE_LIMIT_COOLDOWN
+        logger.warning(f"[GEMINI] rate limited; pausing AI calls for {GEMINI_RATE_LIMIT_COOLDOWN}s")
 
     _REFUSAL_PATTERNS = (
         re.compile(r"\b(?:i\s+can(?:'?t|not)|i\s+won'?t|i\s+must\s+decline|cannot\s+help|not\s+able\s+to\s+help|against\s+(?:my|the)\s+(?:rules|policy))\b", re.I),
@@ -1729,6 +1751,8 @@ class GeminiClient:
         """Single AI call with explicit refusal/error separation and real sources."""
         if not self._ready:
             return AIResponse("", "error")
+        if self.is_rate_limited():
+            return AIResponse("", "quota")
         try:
             contents = []
             for entry in conversation_history:
@@ -1770,11 +1794,14 @@ class GeminiClient:
                 return AIResponse("", "error", sources)
             return AIResponse(text.strip(), "ok", sources)
         except Exception as e:
+            if self._is_quota_error(e):
+                self._enter_cooldown()
+                return AIResponse("", "quota")
             logger.error(f"[GEMINI] ask failed: {type(e).__name__}: {e}")
             return AIResponse("", "error")
 
     async def get_embedding(self, text: str) -> Optional[List[float]]:
-        if not self._ready:
+        if not self._ready or self.is_rate_limited():
             return None
         try:
             result = await self._client.aio.models.embed_content(
@@ -1788,6 +1815,9 @@ class GeminiClient:
                 return result.embeddings[0].values
             return None
         except Exception as e:
+            if self._is_quota_error(e):
+                self._enter_cooldown()
+                return None
             logger.error(f"[GEMINI] embedding failed: {type(e).__name__}: {e}")
             return None
             result = await self._client.aio.models.embed_content(model=EMBEDDING_MODEL, contents=text)
@@ -1797,17 +1827,20 @@ class GeminiClient:
             logger.error(f"[GEMINI] embedding failed: {type(e).__name__}"); return None
 
     async def ask_vision(self, system_prompt: str, text: str, image_bytes: bytes, mime_type: str = "image/jpeg") -> Optional[str]:
-        if not self._ready: return None
+        if not self._ready or self.is_rate_limited(): return None
         try:
             contents = [genai_types.Part.from_text(text=text), genai_types.Part.from_bytes(data=image_bytes, mime_type=mime_type)]
             config = genai_types.GenerateContentConfig(system_instruction=system_prompt, temperature=0.7, max_output_tokens=1000)
             response = await self._client.aio.models.generate_content(model=self.model, contents=contents, config=config)
             return response.text.strip() if response.text else None
         except Exception as e:
+            if self._is_quota_error(e):
+                self._enter_cooldown()
+                return None
             logger.error(f"[GEMINI] vision failed: {type(e).__name__}"); return None
 
     async def extract_facts(self, user_message: str, bot_reply: str) -> List[Dict[str, Any]]:
-        if not self._ready: return []
+        if not self._ready or self.is_rate_limited(): return []
         try:
             prompt = f"رسالة المستخدم:\n{user_message}\n\nرد البوت:\n{bot_reply}\n\nاستخرج الحقائق الشخصية عن المستخدم فقط."
             config = genai_types.GenerateContentConfig(system_instruction=self.FACT_EXTRACTION_SYSTEM, temperature=0.1, max_output_tokens=500, response_mime_type="application/json")
@@ -1826,7 +1859,10 @@ class GeminiClient:
                 except Exception: conf = 0.8
                 clean.append({"key": k, "value": v, "confidence": max(0.1, min(1.0, conf))})
             return clean
-        except Exception: return []
+        except Exception as e:
+            if self._is_quota_error(e):
+                self._enter_cooldown()
+            return []
 
     @staticmethod
     def _looks_like_secret(text: str) -> bool:
@@ -1998,6 +2034,8 @@ class LifestyleManager:
         history = await self.bot.db.get_recent_movie_keys(guild_id, limit=80)
         used = [str(item["movie_key"]) for item in history]
         for attempt in range(MOVIE_SUGGEST_ATTEMPTS):
+            if self.bot.ai_client.is_rate_limited():
+                return None
             prompt = (
                 "Suggest the exact title of ONE real, well-known film. English only. "
                 f"Never repeat any of these: {used[:50]}. Return only the film title."
@@ -2015,6 +2053,8 @@ class LifestyleManager:
                 continue
             if any(movies_too_similar(key, old) for old in used):
                 continue
+            if self.bot.ai_client.is_rate_limited():
+                return None
             verified = await self.bot.ai_client.ask(
                 system_prompt="You verify film titles. Reply YES only for a real film, otherwise NO.",
                 conversation_history=[], user_message=f'Is "{title}" a real film?',
@@ -2035,6 +2075,8 @@ class LifestyleManager:
             except Exception: pass
         recent_str = ", ".join(recent) if recent else "none"
         for attempt in range(3):
+            if self.bot.ai_client.is_rate_limited():
+                return None
             prompt = (
                 f"Suggest one short English name for a {activity_type} activity of a gamer. "
                 f"Do not repeat: {recent_str}. Return only the name."
@@ -2073,6 +2115,9 @@ class LifestyleManager:
     async def _loop(self):
         await asyncio.sleep(15)
         while self._running:
+            if self.bot.ai_client.is_rate_limited():
+                await asyncio.sleep(60)
+                continue
             try:
                 act_type = self._pick_activity_type()
                 if act_type == "netflix" and not await self._can_watch_movie():
@@ -2131,6 +2176,8 @@ class ProactiveManager:
                     for ch_id in channels:
                         channel = guild.get_channel(ch_id)
                         if not channel or not isinstance(channel, discord.TextChannel): continue
+                        if self.bot.ai_client.is_rate_limited():
+                            continue
 
                         state = await self.bot.db.get_proactive_state(guild.id, ch_id)
                         if not state: continue

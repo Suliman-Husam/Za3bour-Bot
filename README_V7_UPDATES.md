@@ -17,6 +17,7 @@
 | `/deep_search` | Topic select → modal → review/confirm → grounded two-stage research → paginated embeds with sources and date. Per-user sessions with owner checks, state locking, and timeout handling; no search before confirmation. |
 | Lifestyle | Movie names are AI-generated (no fixed in-code list used for selection), deduplicated by normalized key + similarity + DB history, existence-checked with grounding, max 2 per 24h with minimum gap persisted in `movie_schedule`. Gaming weight raised to 0.50 vs movies 0.20. |
 | Health / deployment | `Dockerfile` now runs `server.py` (was the non-existent `bot3.py`); health flags are updated from `on_ready`/`close`. `aiohttp` declared explicitly in `requirements.txt`. |
+| Render hotfix | `record_movie` no longer calls the non-existent `make_interval(hours => double precision)`; it uses `interval * double precision`. A Gemini 429/quota error now pauses all AI calls for `GEMINI_RATE_LIMIT_COOLDOWN` seconds and returns a dedicated natural reply instead of repeated error logs. |
 
 ## 2. Files modified
 
@@ -54,6 +55,7 @@ New optional variables with defaults:
 | `BORED_CHECK_INTERVAL_SECONDS` | `300` | bored-loop check interval |
 | `BORED_CHANNEL_ID` | `0` | explicit bored channel (falls back to guild config `bored_channel_id`, then `ai_chat_channel_id`) |
 | `WEB_SEARCH_ENABLED` | `true` | enable grounded web search |
+| `GEMINI_RATE_LIMIT_COOLDOWN` | `120` | seconds to pause all AI calls after a 429/quota response |
 | `DEEP_SEARCH_TIMEOUT_SECONDS` | `600` | interactive session timeout |
 | `DEEP_SEARCH_MAX_TOKENS` | `4000` | deep report token cap |
 | `MOVIE_MIN_GAP_HOURS` | `6` | minimum gap between movies |
@@ -66,7 +68,7 @@ Existing variables (`GEMINI_MODEL`, `GEMINI_REQUEST_TIMEOUT`, `LIFESTYLE_WEIGHT_
 
 ## 6. Tests actually executed
 
-Command: `python -m unittest discover -s tests -v` — **14 tests, all passing** (exit code 0).
+Command: `python -m unittest discover -s tests -v` — **15 tests, all passing** (exit code 0).
 
 Included: the exact Lara save/restart/mention/retrieval scenario, viewer-scope privacy, refusal vs. technical separation, mood/image mapping with real files present, English-only presentation, absence of internal emotion fields in `/zaboor_mood`, concurrent image-quota enforcement, proactive variety, concurrent single-winner bored claim, button-label word counts, knowledge secret rejection, web-source formatting, movie deduplication, and static safety guards (no `bot3.py`, no `DROP TABLE`, no `TRUNCATE`).
 

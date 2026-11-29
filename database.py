@@ -975,10 +975,10 @@ class UserProfileDB:
                     await conn.execute(
                         """
                         INSERT INTO movie_schedule (guild_id, last_watched_at, next_allowed_at)
-                        VALUES ($1, NOW(), NOW() + make_interval(hours => $2::double precision))
+                        VALUES ($1, NOW(), NOW() + ($2::double precision * INTERVAL '1 hour'))
                         ON CONFLICT (guild_id) DO UPDATE SET
                             last_watched_at = NOW(),
-                            next_allowed_at = NOW() + make_interval(hours => $2::double precision)
+                            next_allowed_at = NOW() + ($2::double precision * INTERVAL '1 hour')
                         """,
                         guild_id, float(min_gap_hours)
                     )

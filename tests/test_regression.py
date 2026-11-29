@@ -257,6 +257,18 @@ class UnitTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(ok, "Elden Ring رهيب 🎮")
 
+    async def test_quota_cooldown_suppresses_repeated_calls(self):
+        bot = NewBot(FakeDB()).instance
+        ai = bot.ai_client
+        self.assertTrue(ai._is_quota_error(RuntimeError("429 RESOURCE_EXHAUSTED")))
+        self.assertFalse(ai._is_quota_error(RuntimeError("network down")))
+        ai._enter_cooldown()
+        self.assertTrue(ai.is_rate_limited())
+        result = await ai.ask_detailed("sys", [], "hello")
+        self.assertEqual(result.status, "quota")
+        reply = bot_module.build_ai_reply(result, False, lambda t: t, bot.refusal_responder)
+        self.assertIn(reply, bot_module.QUOTA_LINES)
+
     async def test_mood_images_match_current_state(self):
         cases = {
             "normal": "mood/normal.png", "happy": "mood/happy.png",
@@ -378,6 +390,9 @@ class UnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("deep_search", bot_source)
         self.assertIn("zaboor_knowledge", bot_source)
         self.assertIn("consume_image_slot", db_source)
+        # PostgreSQL has no make_interval(hours => double precision) overload.
+        self.assertNotIn("make_interval", db_source)
+        self.assertIn("INTERVAL '1 hour'", db_source)
 
 
 if __name__ == "__main__":
