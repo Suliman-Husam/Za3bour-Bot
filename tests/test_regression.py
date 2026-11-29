@@ -421,6 +421,7 @@ class UnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("INTERVAL '1 hour'", db_source)
         self.assertNotIn("sk-or-v1-", bot_source)
         self.assertIn("OPENROUTER_API_KEY", bot_source)
+        self.assertIn('"/" not in OPENROUTER_MODEL', bot_source)
 
 
 if __name__ == "__main__":

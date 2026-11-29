@@ -58,7 +58,7 @@ New optional variables with defaults:
 | `WEB_SEARCH_ENABLED` | `true` | enable grounded web search |
 | `GEMINI_RATE_LIMIT_COOLDOWN` | `120` | seconds to pause Gemini after a 429/quota response |
 | `OPENROUTER_API_KEY`, `OPENROUTER_API_KEY_1` … `_10` | unset | fallback provider keys; never hard-coded |
-| `OPENROUTER_MODEL` | `openrouter/free` | fallback model slug |
+| `OPENROUTER_MODEL` | `openrouter/free` | fallback model slug — must be `provider/model` (bare `:free` is invalid and auto-corrected to the default) |
 | `OPENROUTER_BASE_URL` | `https://openrouter.ai/api/v1` | fallback endpoint |
 | `OPENROUTER_REQUEST_TIMEOUT` | `60` | fallback request timeout |
 | `OPENROUTER_KEY_COOLDOWN` | `60` | per-key cooldown after failure |

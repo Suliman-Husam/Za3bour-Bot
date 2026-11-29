@@ -99,7 +99,11 @@ GEMINI_RATE_LIMIT_COOLDOWN = int(os.getenv("GEMINI_RATE_LIMIT_COOLDOWN", "120"))
 
 # OpenRouter fallback (used only when Gemini returns 429 / quota errors)
 OPENROUTER_BASE_URL = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
-OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openrouter/free")
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openrouter/free").strip()
+# OpenRouter model IDs are always "provider/model[:free]"; bare ":free" is invalid.
+if not OPENROUTER_MODEL or "/" not in OPENROUTER_MODEL or OPENROUTER_MODEL == ":free":
+    print(f"[CONFIG] Invalid OPENROUTER_MODEL={OPENROUTER_MODEL!r}; using 'openrouter/free'")
+    OPENROUTER_MODEL = "openrouter/free"
 OPENROUTER_REQUEST_TIMEOUT = int(os.getenv("OPENROUTER_REQUEST_TIMEOUT", "60"))
 OPENROUTER_KEY_COOLDOWN = int(os.getenv("OPENROUTER_KEY_COOLDOWN", "60"))
 
