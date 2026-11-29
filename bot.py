@@ -66,6 +66,13 @@ except ImportError:
     genai_types = None
     _GENAI_AVAILABLE = False
 
+try:
+    from openai import AsyncOpenAI
+    _OPENAI_AVAILABLE = True
+except ImportError:
+    AsyncOpenAI = None
+    _OPENAI_AVAILABLE = False
+
 # ============================================================
 # 0. معلومات المطور والسيرفر (ثابتة)
 # ============================================================
@@ -89,6 +96,12 @@ GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 GEMINI_ENABLE_GROUNDING = os.getenv("GEMINI_ENABLE_GROUNDING", "true").lower() in ("1", "true", "yes")
 GEMINI_REQUEST_TIMEOUT = int(os.getenv("GEMINI_REQUEST_TIMEOUT", "60"))
 GEMINI_RATE_LIMIT_COOLDOWN = int(os.getenv("GEMINI_RATE_LIMIT_COOLDOWN", "120"))
+
+# OpenRouter fallback (used only when Gemini returns 429 / quota errors)
+OPENROUTER_BASE_URL = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
+OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openrouter/free")
+OPENROUTER_REQUEST_TIMEOUT = int(os.getenv("OPENROUTER_REQUEST_TIMEOUT", "60"))
+OPENROUTER_KEY_COOLDOWN = int(os.getenv("OPENROUTER_KEY_COOLDOWN", "60"))
 
 # Concurrent Processing Settings
 ZABBOUR_QUEUE_SIZE = int(os.getenv("ZABBOUR_QUEUE_SIZE", "50"))
@@ -1698,6 +1711,99 @@ def build_ai_reply(ai_result: AIResponse, use_search: bool, sanitize_fn, respond
     return response
 
 
+class OpenRouterClient:
+    """OpenAI-compatible fallback provider with multiple key failover.
+
+    Keys are read from environment variables only:
+    OPENROUTER_API_KEY, OPENROUTER_API_KEY_1 ... OPENROUTER_API_KEY_10.
+    """
+
+    def __init__(self):
+        self.keys: List[str] = []
+        legacy = os.getenv("OPENROUTER_API_KEY", "")
+        if legacy and legacy.strip():
+            self.keys.append(legacy.strip())
+        for index in range(1, 11):
+            key = os.getenv(f"OPENROUTER_API_KEY_{index}", "")
+            if key and key.strip() and key.strip() not in self.keys:
+                self.keys.append(key.strip())
+        self.clients = []
+        if _OPENAI_AVAILABLE and self.keys:
+            for key in self.keys:
+                try:
+                    self.clients.append(AsyncOpenAI(
+                        api_key=key,
+                        base_url=OPENROUTER_BASE_URL,
+                        timeout=OPENROUTER_REQUEST_TIMEOUT,
+                    ))
+                except Exception as e:
+                    logger.warning(f"[OPENROUTER] client init failed: {type(e).__name__}")
+        self._cooldown: Dict[int, float] = {}
+        self._index = 0
+
+    def is_configured(self) -> bool:
+        return bool(self.clients)
+
+    @staticmethod
+    def _is_quota_error(exception: Exception) -> bool:
+        text = f"{type(exception).__name__} {exception}".lower()
+        return "429" in text or "quota" in text or "resource_exhausted" in text or "insufficient" in text
+
+    def _pick_client(self) -> Tuple[int, object]:
+        now = time.time()
+        for offset in range(len(self.clients)):
+            index = (self._index + offset) % len(self.clients)
+            if now >= self._cooldown.get(index, 0.0):
+                self._index = (index + 1) % len(self.clients)
+                return index, self.clients[index]
+        index = min(range(len(self.clients)), key=lambda i: self._cooldown.get(i, 0.0))
+        return index, self.clients[index]
+
+    async def ask(self, system_prompt: str, conversation_history: List[Dict[str, str]],
+                  user_message: str, temperature: float = 1.0,
+                  max_tokens: int = 3000) -> AIResponse:
+        if not self.clients:
+            return AIResponse("", "error")
+        messages = [{"role": "system", "content": system_prompt}]
+        for entry in conversation_history:
+            role = "user" if entry.get("role") == "user" else "assistant"
+            content = entry.get("content", "")
+            if role == "user" and entry.get("user_name"):
+                content = f"[{entry['user_name']}]: {content}"
+            messages.append({"role": role, "content": content})
+        messages.append({"role": "user", "content": user_message})
+
+        last_error = None
+        quota_seen = False
+        for attempt in range(len(self.clients)):
+            index, client = self._pick_client()
+            try:
+                response = await client.chat.completions.create(
+                    model=OPENROUTER_MODEL,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+                text = ""
+                choices = getattr(response, "choices", None) or []
+                if choices:
+                    text = (getattr(choices[0].message, "content", None) or "").strip()
+                if not text:
+                    return AIResponse("", "error")
+                if GeminiClient._is_refusal_text(text):
+                    return AIResponse("", "refusal")
+                return AIResponse(text, "ok")
+            except Exception as e:
+                last_error = e
+                quota_seen = quota_seen or self._is_quota_error(e)
+                self._cooldown[index] = time.time() + OPENROUTER_KEY_COOLDOWN
+                logger.warning(f"[OPENROUTER] key #{index + 1} unavailable: {type(e).__name__}")
+        if quota_seen:
+            return AIResponse("", "quota")
+        logger.error(f"[OPENROUTER] all keys failed: {type(last_error).__name__ if last_error else 'unknown'}")
+        return AIResponse("", "error")
+
+
 class GeminiClient:
     FACT_EXTRACTION_SYSTEM = """أنت نظام استخراج حقائق. من المحادثة التالية، استخرج أي حقائق شخصية عن المستخدم.
 أرجع JSON فقط بالصيغة:
@@ -1709,6 +1815,9 @@ class GeminiClient:
         self.api_key = GEMINI_API_KEY; self.model = GEMINI_MODEL; self.enable_grounding = GEMINI_ENABLE_GROUNDING
         self._client = None; self._ready = False
         self._cooldown_until = 0.0
+        self.fallback = OpenRouterClient()
+        if self.fallback.is_configured():
+            logger.info(f"✅ OpenRouter fallback ready (model={OPENROUTER_MODEL}, keys={len(self.fallback.keys)})")
         if _GENAI_AVAILABLE and self.api_key:
             try:
                 self._client = genai.Client(api_key=self.api_key); self._ready = True
@@ -1747,12 +1856,21 @@ class GeminiClient:
         result = await self.ask_detailed(system_prompt, conversation_history, user_message, temperature, max_tokens, use_grounding)
         return result.text if result.status == "ok" else None
 
+    async def _use_fallback(self, system_prompt: str, conversation_history: List[Dict[str, str]],
+                            user_message: str, temperature: float, max_tokens: int) -> AIResponse:
+        if self.fallback and self.fallback.is_configured():
+            result = await self.fallback.ask(system_prompt, conversation_history, user_message, temperature, max_tokens)
+            if result.status == "ok":
+                logger.info("[AI] Gemini unavailable — replied via OpenRouter fallback")
+            return result
+        return AIResponse("", "quota")
+
     async def ask_detailed(self, system_prompt: str, conversation_history: List[Dict[str, str]], user_message: str, temperature: float = 1.0, max_tokens: int = 3000, use_grounding: Optional[bool] = None) -> AIResponse:
         """Single AI call with explicit refusal/error separation and real sources."""
         if not self._ready:
-            return AIResponse("", "error")
+            return await self._use_fallback(system_prompt, conversation_history, user_message, temperature, max_tokens)
         if self.is_rate_limited():
-            return AIResponse("", "quota")
+            return await self._use_fallback(system_prompt, conversation_history, user_message, temperature, max_tokens)
         try:
             contents = []
             for entry in conversation_history:
@@ -1796,7 +1914,7 @@ class GeminiClient:
         except Exception as e:
             if self._is_quota_error(e):
                 self._enter_cooldown()
-                return AIResponse("", "quota")
+                return await self._use_fallback(system_prompt, conversation_history, user_message, temperature, max_tokens)
             logger.error(f"[GEMINI] ask failed: {type(e).__name__}: {e}")
             return AIResponse("", "error")
 

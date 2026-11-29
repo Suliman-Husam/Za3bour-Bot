@@ -16,6 +16,7 @@ import asyncio
 import os
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 PROJECT_DIR = Path(__file__).resolve().parents[1]
@@ -269,6 +270,31 @@ class UnitTests(unittest.IsolatedAsyncioTestCase):
         reply = bot_module.build_ai_reply(result, False, lambda t: t, bot.refusal_responder)
         self.assertIn(reply, bot_module.QUOTA_LINES)
 
+    async def test_openrouter_fallback_loads_keys_from_env_only(self):
+        with mock.patch.dict(os.environ, {
+            "OPENROUTER_API_KEY": "dummy-primary",
+            "OPENROUTER_API_KEY_1": "dummy-secondary",
+            "OPENROUTER_API_KEY_2": "dummy-primary",
+        }, clear=False):
+            client = bot_module.OpenRouterClient()
+        self.assertTrue(client.is_configured())
+        self.assertEqual(len(client.keys), 2, "duplicate keys must not create extra clients")
+        index, chosen = client._pick_client()
+        self.assertIn(index, (0, 1))
+        self.assertIsNotNone(chosen)
+        client._cooldown[index] = 9999999999.0
+        self.assertTrue(client._is_quota_error(RuntimeError("429 quota exceeded")))
+        self.assertFalse(client._is_quota_error(RuntimeError("connection reset")))
+
+    async def test_no_fallback_without_api_keys(self):
+        with mock.patch.dict(os.environ, {
+            "OPENROUTER_API_KEY": "", "OPENROUTER_API_KEY_1": "",
+        }, clear=False):
+            client = bot_module.OpenRouterClient()
+        self.assertFalse(client.is_configured())
+        result = await client.ask("sys", [], "hello")
+        self.assertEqual(result.status, "error")
+
     async def test_mood_images_match_current_state(self):
         cases = {
             "normal": "mood/normal.png", "happy": "mood/happy.png",
@@ -393,6 +419,8 @@ class UnitTests(unittest.IsolatedAsyncioTestCase):
         # PostgreSQL has no make_interval(hours => double precision) overload.
         self.assertNotIn("make_interval", db_source)
         self.assertIn("INTERVAL '1 hour'", db_source)
+        self.assertNotIn("sk-or-v1-", bot_source)
+        self.assertIn("OPENROUTER_API_KEY", bot_source)
 
 
 if __name__ == "__main__":
