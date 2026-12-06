@@ -5,7 +5,7 @@
 زعبور (Za3bour) – بوت Discord AI مع أنظمة شخصية، قواعد صارمة، تعديل، ووعي بالسيرفر.
 V6 changes (RAG, Vision, Proactive, Lifestyle):
   - Added pgvector support via database.py.
-  - Added GeminiClient.get_embedding & ask_vision.
+  - Added AI embedding & vision support (GroqCloud chat, optional embeddings).
   - Added RAGManager for summary generation and retrieval.
   - Added LifestyleManager for AI-driven activity generation and presence.
   - Added ProactiveManager for server engagement.
@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone, date
 from pathlib import Path
 import aiohttp
+import base64
 import io
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from PIL import Image
@@ -90,22 +91,27 @@ load_dotenv()
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 
-# === V6: Gemini configuration ===
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
-GEMINI_ENABLE_GROUNDING = os.getenv("GEMINI_ENABLE_GROUNDING", "true").lower() in ("1", "true", "yes")
-GEMINI_REQUEST_TIMEOUT = int(os.getenv("GEMINI_REQUEST_TIMEOUT", "60"))
-GEMINI_RATE_LIMIT_COOLDOWN = int(os.getenv("GEMINI_RATE_LIMIT_COOLDOWN", "120"))
+# === AI provider: GroqCloud (OpenAI-compatible API) ===
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b").strip() or "qwen/qwen3.8-27b"
+GROQ_BASE_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1").strip() or "https://api.groq.com/openai/v1"
+GROQ_REQUEST_TIMEOUT = float(os.getenv("GROQ_REQUEST_TIMEOUT", "60"))
+GROQ_MAX_RETRIES = max(0, int(os.getenv("GROQ_MAX_RETRIES", "2")))
+GROQ_RETRY_BASE_DELAY = max(0.2, float(os.getenv("GROQ_RETRY_BASE_DELAY", "1.5")))
+GROQ_MAX_RETRY_WAIT = max(1.0, float(os.getenv("GROQ_MAX_RETRY_WAIT", "30")))
+GROQ_RATE_LIMIT_COOLDOWN = int(os.getenv("GROQ_RATE_LIMIT_COOLDOWN", "60"))
+# Optional Groq reasoning knobs. Empty effort means: do not send the parameter.
+GROQ_REASONING_EFFORT = os.getenv("GROQ_REASONING_EFFORT", "none").strip()
+# "hidden" keeps any reasoning out of the Discord-visible text.
+GROQ_REASONING_FORMAT = os.getenv("GROQ_REASONING_FORMAT", "hidden").strip()
+GROQ_MODEL_MAX_OUTPUT_TOKENS = 16384
 
-# OpenRouter fallback (used only when Gemini returns 429 / quota errors)
-OPENROUTER_BASE_URL = os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
-OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "openrouter/free").strip()
-# OpenRouter model IDs are always "provider/model[:free]"; bare ":free" is invalid.
-if not OPENROUTER_MODEL or "/" not in OPENROUTER_MODEL or OPENROUTER_MODEL == ":free":
-    print(f"[CONFIG] Invalid OPENROUTER_MODEL={OPENROUTER_MODEL!r}; using 'openrouter/free'")
-    OPENROUTER_MODEL = "openrouter/free"
-OPENROUTER_REQUEST_TIMEOUT = int(os.getenv("OPENROUTER_REQUEST_TIMEOUT", "60"))
-OPENROUTER_KEY_COOLDOWN = int(os.getenv("OPENROUTER_KEY_COOLDOWN", "60"))
+# Optional embeddings only. Groq has no embeddings endpoint, so RAG
+# embeddings keep using Gemini when GEMINI_API_KEY is configured; otherwise
+# RAG retrieval is skipped gracefully and conversations still run on Groq.
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "text-embedding-004")
+EMBEDDING_DIMENSIONS = 768
 
 # Concurrent Processing Settings
 ZABBOUR_QUEUE_SIZE = int(os.getenv("ZABBOUR_QUEUE_SIZE", "50"))
@@ -123,7 +129,6 @@ LIFECYCLE_TICK_SECONDS = int(os.getenv("LIFECYCLE_TICK_SECONDS", "30"))
 
 # RAG Settings
 RAG_SUMMARY_THRESHOLD = int(os.getenv("RAG_SUMMARY_THRESHOLD", "10"))
-EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "text-embedding-004")
 
 # Proactive Settings
 PROACTIVE_INTERVAL_HOURS = int(os.getenv("PROACTIVE_INTERVAL_HOURS", "2"))
@@ -188,8 +193,8 @@ BASE_DIR = Path(__file__).resolve().parent
 
 if not DISCORD_TOKEN:
     raise ValueError("❌ DISCORD_TOKEN غير موجود في ملف .env")
-if not GEMINI_API_KEY:
-    raise ValueError("❌ GEMINI_API_KEY غير موجود في ملف .env")
+if not GROQ_API_KEY:
+    raise ValueError("❌ GROQ_API_KEY غير موجود في ملف .env")
 
 # ============================================================
 # 2. إعدادات البوت الأساسية
@@ -1665,13 +1670,13 @@ class ConversationMemory:
         self.histories.clear(); self.context.clear()
 
 # ============================================================
-# 12. GeminiClient (V6: Embeddings + Vision)
+# 12. AI clients (GroqCloud chat + optional embeddings)
 # ============================================================
 @dataclass
 class AIResponse:
     """Result of an AI call, separating refusals from technical failures."""
     text: str
-    status: str = "ok"  # ok | refusal | error
+    status: str = "ok"  # ok | refusal | error | quota
     sources: list = None
 
     def __post_init__(self):
@@ -1715,124 +1720,36 @@ def build_ai_reply(ai_result: AIResponse, use_search: bool, sanitize_fn, respond
     return response
 
 
-class OpenRouterClient:
-    """OpenAI-compatible fallback provider with multiple key failover.
+class EmbeddingClient:
+    """Optional embeddings provider for RAG.
 
-    Keys are read from environment variables only:
-    OPENROUTER_API_KEY, OPENROUTER_API_KEY_1 ... OPENROUTER_API_KEY_10.
+    Groq exposes no embeddings endpoint. To avoid breaking the existing
+    pgvector memory, embeddings stay on Gemini *only* when GEMINI_API_KEY is
+    configured. Without a key, RAG retrieval is skipped gracefully and every
+    conversation path still runs on Groq.
     """
 
     def __init__(self):
-        self.keys: List[str] = []
-        legacy = os.getenv("OPENROUTER_API_KEY", "")
-        if legacy and legacy.strip():
-            self.keys.append(legacy.strip())
-        for index in range(1, 11):
-            key = os.getenv(f"OPENROUTER_API_KEY_{index}", "")
-            if key and key.strip() and key.strip() not in self.keys:
-                self.keys.append(key.strip())
-        self.clients = []
-        if _OPENAI_AVAILABLE and self.keys:
-            for key in self.keys:
-                try:
-                    self.clients.append(AsyncOpenAI(
-                        api_key=key,
-                        base_url=OPENROUTER_BASE_URL,
-                        timeout=OPENROUTER_REQUEST_TIMEOUT,
-                    ))
-                except Exception as e:
-                    logger.warning(f"[OPENROUTER] client init failed: {type(e).__name__}")
-        self._cooldown: Dict[int, float] = {}
-        self._index = 0
-
-    def is_configured(self) -> bool:
-        return bool(self.clients)
-
-    @staticmethod
-    def _is_quota_error(exception: Exception) -> bool:
-        text = f"{type(exception).__name__} {exception}".lower()
-        return "429" in text or "quota" in text or "resource_exhausted" in text or "insufficient" in text
-
-    def _pick_client(self) -> Tuple[int, object]:
-        now = time.time()
-        for offset in range(len(self.clients)):
-            index = (self._index + offset) % len(self.clients)
-            if now >= self._cooldown.get(index, 0.0):
-                self._index = (index + 1) % len(self.clients)
-                return index, self.clients[index]
-        index = min(range(len(self.clients)), key=lambda i: self._cooldown.get(i, 0.0))
-        return index, self.clients[index]
-
-    async def ask(self, system_prompt: str, conversation_history: List[Dict[str, str]],
-                  user_message: str, temperature: float = 1.0,
-                  max_tokens: int = 3000) -> AIResponse:
-        if not self.clients:
-            return AIResponse("", "error")
-        messages = [{"role": "system", "content": system_prompt}]
-        for entry in conversation_history:
-            role = "user" if entry.get("role") == "user" else "assistant"
-            content = entry.get("content", "")
-            if role == "user" and entry.get("user_name"):
-                content = f"[{entry['user_name']}]: {content}"
-            messages.append({"role": role, "content": content})
-        messages.append({"role": "user", "content": user_message})
-
-        last_error = None
-        quota_seen = False
-        for attempt in range(len(self.clients)):
-            index, client = self._pick_client()
-            try:
-                response = await client.chat.completions.create(
-                    model=OPENROUTER_MODEL,
-                    messages=messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                )
-                text = ""
-                choices = getattr(response, "choices", None) or []
-                if choices:
-                    text = (getattr(choices[0].message, "content", None) or "").strip()
-                if not text:
-                    return AIResponse("", "error")
-                if GeminiClient._is_refusal_text(text):
-                    return AIResponse("", "refusal")
-                return AIResponse(text, "ok")
-            except Exception as e:
-                last_error = e
-                quota_seen = quota_seen or self._is_quota_error(e)
-                self._cooldown[index] = time.time() + OPENROUTER_KEY_COOLDOWN
-                logger.warning(f"[OPENROUTER] key #{index + 1} unavailable: {type(e).__name__}")
-        if quota_seen:
-            return AIResponse("", "quota")
-        logger.error(f"[OPENROUTER] all keys failed: {type(last_error).__name__ if last_error else 'unknown'}")
-        return AIResponse("", "error")
-
-
-class GeminiClient:
-    FACT_EXTRACTION_SYSTEM = """أنت نظام استخراج حقائق. من المحادثة التالية، استخرج أي حقائق شخصية عن المستخدم.
-أرجع JSON فقط بالصيغة:
-{"facts": [{"key": "name", "value": "أحمد", "confidence": 0.9}]}
-إذا لم تجد حقائق جديدة، أرجع {"facts": []}.
-لا تخترع حقائق غير موجودة في النص."""
-
-    def __init__(self):
-        self.api_key = GEMINI_API_KEY; self.model = GEMINI_MODEL; self.enable_grounding = GEMINI_ENABLE_GROUNDING
-        self._client = None; self._ready = False
+        self.api_key = GEMINI_API_KEY
+        self.model = EMBEDDING_MODEL
+        self._client = None
+        self._ready = False
         self._cooldown_until = 0.0
-        self.fallback = OpenRouterClient()
-        if self.fallback.is_configured():
-            logger.info(f"✅ OpenRouter fallback ready (model={OPENROUTER_MODEL}, keys={len(self.fallback.keys)})")
         if _GENAI_AVAILABLE and self.api_key:
             try:
-                self._client = genai.Client(api_key=self.api_key); self._ready = True
-                logger.info(f"✅ Gemini client ready (model={self.model}, grounding={self.enable_grounding})")
-            except Exception as e: logger.error(f"[GEMINI] init failed: {type(e).__name__}")
-        else: logger.error("❌ Gemini SDK غير مثبت أو API KEY مفقود.")
+                self._client = genai.Client(api_key=self.api_key)
+                self._ready = True
+                logger.info(f"✅ Embedding client ready (provider=Gemini, model={self.model})")
+            except Exception as e:
+                logger.error(f"[EMBEDDING] init failed: {type(e).__name__}")
+        else:
+            logger.info("[EMBEDDING] disabled (no GEMINI_API_KEY/SDK); RAG retrieval will be skipped")
 
-    def is_configured(self) -> bool: return self._ready
+    def is_configured(self) -> bool:
+        return self._ready
 
     def is_rate_limited(self) -> bool:
-        return time.time() < getattr(self, "_cooldown_until", 0.0)
+        return time.time() < self._cooldown_until
 
     @staticmethod
     def _is_quota_error(exception: Exception) -> bool:
@@ -1840,8 +1757,100 @@ class GeminiClient:
         return "429" in text or "resource_exhausted" in text or "quota" in text
 
     def _enter_cooldown(self):
-        self._cooldown_until = time.time() + GEMINI_RATE_LIMIT_COOLDOWN
-        logger.warning(f"[GEMINI] rate limited; pausing AI calls for {GEMINI_RATE_LIMIT_COOLDOWN}s")
+        self._cooldown_until = time.time() + GROQ_RATE_LIMIT_COOLDOWN
+        logger.warning(f"[EMBEDDING] rate limited; pausing embeddings for {GROQ_RATE_LIMIT_COOLDOWN}s")
+
+    async def get_embedding(self, text: str) -> Optional[List[float]]:
+        if not self._ready or self.is_rate_limited() or not text:
+            return None
+        try:
+            result = await self._client.aio.models.embed_content(
+                model=self.model,
+                contents=text,
+                config=genai_types.EmbedContentConfig(output_dimensionality=EMBEDDING_DIMENSIONS),
+            )
+            if result.embeddings and len(result.embeddings) > 0:
+                return result.embeddings[0].values
+            return None
+        except Exception as e:
+            if self._is_quota_error(e):
+                self._enter_cooldown()
+                return None
+            logger.error(f"[EMBEDDING] failed: {type(e).__name__}")
+            return None
+
+
+class GroqClient:
+    """GroqCloud chat client over the OpenAI-compatible API.
+
+    Personality, prompts, context management and memory are untouched: this
+    class only transports them to Groq and normalises parameters, retries,
+    timeouts and errors.
+    """
+
+    FACT_EXTRACTION_SYSTEM = """أنت نظام استخراج حقائق. من المحادثة التالية، استخرج أي حقائق شخصية عن المستخدم.
+أرجع JSON فقط بالصيغة:
+{"facts": [{"key": "name", "value": "أحمد", "confidence": 0.9}]}
+إذا لم تجد حقائق جديدة، أرجع {"facts": []}.
+لا تخترع حقائق غير موجودة في النص."""
+
+    MAX_OUTPUT_TOKENS = GROQ_MODEL_MAX_OUTPUT_TOKENS
+    # The Qwen model on Groq has no native web-search tool. Call sites can
+    # check this flag instead of pretending that sources were retrieved.
+    supports_web_grounding = False
+
+    # Human-readable error classes used in logs (never the raw provider body).
+    ERROR_LABELS = {
+        "auth": "authentication_error",
+        "model_not_found": "model_not_found",
+        "rate_limit": "rate_limit",
+        "timeout": "timeout",
+        "network": "network_error",
+        "server": "server_error",
+        "invalid_request": "invalid_request",
+        "context_length": "context_length_exceeded",
+        "unknown": "unknown_error",
+    }
+
+    def __init__(self):
+        self.api_key = GROQ_API_KEY
+        self.model = GROQ_MODEL
+        self.base_url = GROQ_BASE_URL
+        self._client = None
+        self._ready = False
+        self._cooldown_until = 0.0
+        self.embedding_client = EmbeddingClient()
+        if _OPENAI_AVAILABLE and self.api_key:
+            try:
+                self._client = AsyncOpenAI(
+                    api_key=self.api_key,
+                    base_url=self.base_url,
+                    timeout=GROQ_REQUEST_TIMEOUT,
+                    max_retries=0,  # retries are handled here with backoff and logs
+                )
+                self._ready = True
+                logger.info(f"✅ Groq client ready (model={self.model}, base_url={self.base_url})")
+            except Exception as e:
+                logger.error(f"[GROQ] init failed: {type(e).__name__}")
+        else:
+            logger.error("❌ Groq SDK غير مثبت أو GROQ_API_KEY مفقود.")
+
+    def is_configured(self) -> bool:
+        return self._ready
+
+    def is_rate_limited(self) -> bool:
+        return time.time() < self._cooldown_until
+
+    def _cooldown_remaining(self) -> float:
+        return max(0.0, self._cooldown_until - time.time())
+
+    @staticmethod
+    def _is_quota_error(exception: Exception) -> bool:
+        return GroqClient._classify_error(exception) == "rate_limit"
+
+    def _enter_cooldown(self):
+        self._cooldown_until = time.time() + GROQ_RATE_LIMIT_COOLDOWN
+        logger.warning(f"[GROQ] Rate limit reached; pausing AI calls for {GROQ_RATE_LIMIT_COOLDOWN}s")
 
     _REFUSAL_PATTERNS = (
         re.compile(r"\b(?:i\s+can(?:'?t|not)|i\s+won'?t|i\s+must\s+decline|cannot\s+help|not\s+able\s+to\s+help|against\s+(?:my|the)\s+(?:rules|policy))\b", re.I),
@@ -1855,142 +1864,303 @@ class GeminiClient:
             return False
         return any(pattern.search(value) for pattern in cls._REFUSAL_PATTERNS)
 
-    async def ask(self, system_prompt: str, conversation_history: List[Dict[str, str]], user_message: str, temperature: float = 1.0, max_tokens: int = 3000, use_grounding: Optional[bool] = None) -> Optional[str]:
+    @staticmethod
+    def _status_code(exception: Exception) -> Optional[int]:
+        status = getattr(exception, "status_code", None)
+        if status is None:
+            status = getattr(getattr(exception, "response", None), "status_code", None)
+        try:
+            return int(status) if status is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _classify_error(exception: Exception) -> str:
+        text = f"{type(exception).__name__} {exception}".lower()
+        status = GroqClient._status_code(exception)
+        if (
+            "context_length" in text or "context length" in text
+            or "maximum context" in text or "too many tokens" in text
+        ):
+            return "context_length"
+        if isinstance(exception, asyncio.TimeoutError) or "timeout" in text or "timed out" in text:
+            return "timeout"
+        if status == 401 or "authentication" in text or "invalid api key" in text or "unauthorized" in text:
+            return "auth"
+        if status == 404 or "model_not_found" in text or "model not found" in text or "does not exist" in text:
+            return "model_not_found"
+        if status == 429 or "429" in text or "rate limit" in text or "ratelimit" in text or "too many requests" in text:
+            return "rate_limit"
+        if status is not None and status >= 500:
+            return "server"
+        if status == 400 or "invalid_request" in text or "bad request" in text:
+            return "invalid_request"
+        if "connection" in text or "network" in text or "connect" in text:
+            return "network"
+        return "unknown"
+
+    @staticmethod
+    def _retry_after_seconds(exception: Exception) -> Optional[float]:
+        headers = getattr(getattr(exception, "response", None), "headers", None)
+        if not headers:
+            return None
+        raw = None
+        try:
+            raw = headers.get("retry-after") or headers.get("Retry-After")
+        except Exception:
+            raw = None
+        if raw is None:
+            return None
+        try:
+            return max(0.0, float(raw))
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _build_messages(system_prompt: str, conversation_history: List[Dict[str, str]],
+                        user_message: str) -> List[Dict[str, str]]:
+        messages: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
+        for entry in conversation_history or []:
+            role = entry.get("role", "user")
+            if role not in ("user", "assistant"):
+                role = "user"
+            content = entry.get("content", "") or ""
+            if not content:
+                continue
+            if role == "user" and entry.get("user_name"):
+                content = f"[{entry['user_name']}]: {content}"
+            messages.append({"role": role, "content": content})
+        messages.append({"role": "user", "content": user_message})
+        return messages
+
+    @staticmethod
+    def _trim_messages(messages: List[Dict[str, str]]) -> List[Dict[str, str]]:
+        """Keep the system prompt and the newest half of the history."""
+        if len(messages) <= 3:
+            return messages
+        tail = messages[1:]
+        keep = max(2, len(tail) // 2)
+        return [messages[0]] + tail[-keep:]
+
+    @staticmethod
+    def _extract_text(response) -> str:
+        choices = getattr(response, "choices", None) or []
+        if not choices:
+            return ""
+        content = getattr(getattr(choices[0], "message", None), "content", None)
+        if isinstance(content, list):
+            parts = []
+            for part in content:
+                if isinstance(part, dict):
+                    parts.append(str(part.get("text", "")))
+                else:
+                    parts.append(str(getattr(part, "text", "")))
+            content = "".join(parts)
+        return (content or "").strip()
+
+    def _request_kwargs(self, messages: List[Dict[str, str]], temperature: float,
+                        max_tokens: int, response_format: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+        kwargs: Dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": float(temperature),
+            "max_completion_tokens": max(1, min(int(max_tokens), self.MAX_OUTPUT_TOKENS)),
+            "stream": False,
+        }
+        extra_body: Dict[str, Any] = {}
+        if GROQ_REASONING_EFFORT:
+            extra_body["reasoning_effort"] = GROQ_REASONING_EFFORT
+        if GROQ_REASONING_FORMAT:
+            extra_body["reasoning_format"] = GROQ_REASONING_FORMAT
+        if extra_body:
+            # Groq-specific knobs; passed through extra_body so the OpenAI SDK
+            # never rejects them on older versions.
+            kwargs["extra_body"] = extra_body
+        if response_format:
+            kwargs["response_format"] = response_format
+        return kwargs
+
+    async def _chat_completion(self, messages: List[Dict[str, str]], temperature: float = 1.0,
+                               max_tokens: int = 3000, label: str = "chat",
+                               response_format: Optional[Dict[str, str]] = None) -> AIResponse:
+        if not self._ready:
+            return AIResponse("", "error")
+        if self.is_rate_limited():
+            logger.warning(
+                f"[GROQ] Rate limit reached; cooldown active for {self._cooldown_remaining():.0f}s"
+            )
+            return AIResponse("", "quota")
+
+        attempts = GROQ_MAX_RETRIES + 1
+        trimmed = False
+        for attempt in range(1, attempts + 1):
+            started = time.monotonic()
+            logger.info(f"[GROQ] Request started (model={self.model}, label={label}, attempt={attempt})")
+            try:
+                response = await self._client.chat.completions.create(
+                    **self._request_kwargs(messages, temperature, max_tokens, response_format)
+                )
+                elapsed = time.monotonic() - started
+                text = self._extract_text(response)
+                if not text:
+                    logger.warning(
+                        f"[GROQ] Request failed (model={self.model}, error=empty_response, duration={elapsed:.2f}s)"
+                    )
+                    return AIResponse("", "error")
+                if self._is_refusal_text(text):
+                    logger.info(
+                        f"[GROQ] Request succeeded (model={self.model}, refusal=true, duration={elapsed:.2f}s)"
+                    )
+                    return AIResponse("", "refusal")
+                self._cooldown_until = 0.0
+                logger.info(f"[GROQ] Request succeeded (model={self.model}, duration={elapsed:.2f}s)")
+                return AIResponse(text, "ok")
+            except Exception as e:
+                elapsed = time.monotonic() - started
+                kind = self._classify_error(e)
+                status = self._status_code(e)
+                logger.warning(
+                    f"[GROQ] Request failed (model={self.model}, error={self.ERROR_LABELS.get(kind, kind)}, "
+                    f"status={status if status is not None else '-'}, duration={elapsed:.2f}s)"
+                )
+
+                if kind == "context_length":
+                    if not trimmed:
+                        trimmed = True
+                        messages = self._trim_messages(messages)
+                        logger.warning("[GROQ] Context length exceeded; retrying with trimmed history")
+                        continue
+                    return AIResponse("", "error")
+
+                if kind == "rate_limit":
+                    self._enter_cooldown()
+                    header_wait = self._retry_after_seconds(e)
+                    wait = header_wait if header_wait is not None else GROQ_RETRY_BASE_DELAY * (2 ** (attempt - 1))
+                    wait = min(max(0.0, wait), GROQ_MAX_RETRY_WAIT)
+                    if attempt < attempts:
+                        logger.warning(f"[GROQ] Rate limit reached; retrying in {wait:.1f}s")
+                        await asyncio.sleep(wait)
+                        continue
+                    logger.warning("[GROQ] Rate limit reached; no attempts left")
+                    return AIResponse("", "quota")
+
+                if kind in ("auth", "model_not_found", "invalid_request"):
+                    # These never succeed on retry; fail fast with a safe reply.
+                    return AIResponse("", "error")
+
+                if kind == "timeout":
+                    logger.warning(f"[GROQ] Timeout (model={self.model}, attempt={attempt})")
+
+                if attempt < attempts:
+                    delay = min(GROQ_RETRY_BASE_DELAY * (2 ** (attempt - 1)), GROQ_MAX_RETRY_WAIT)
+                    delay += random.uniform(0, 0.5)
+                    await asyncio.sleep(delay)
+                    continue
+                return AIResponse("", "error")
+
+        return AIResponse("", "error")
+
+    async def ask_detailed(self, system_prompt: str, conversation_history: List[Dict[str, str]],
+                           user_message: str, temperature: float = 1.0, max_tokens: int = 3000,
+                           use_grounding: Optional[bool] = None) -> AIResponse:
+        """Single AI call with explicit refusal/error separation.
+
+        The signature is kept identical to the previous provider so every
+        existing call site (chat, diary, lifestyle, proactive, deep search,
+        RAG) keeps working without touching its logic.
+        """
+        if use_grounding and WEB_SEARCH_ENABLED:
+            logger.info(
+                "[GROQ] Web grounding requested, but this model has no native search tool; "
+                "answering without invented sources."
+            )
+        messages = self._build_messages(system_prompt, conversation_history, user_message)
+        return await self._chat_completion(messages, temperature, max_tokens, label="chat")
+
+    async def ask(self, system_prompt: str, conversation_history: List[Dict[str, str]],
+                  user_message: str, temperature: float = 1.0, max_tokens: int = 3000,
+                  use_grounding: Optional[bool] = None) -> Optional[str]:
         """Backwards-compatible text-only interface used by helpers/background tasks."""
-        result = await self.ask_detailed(system_prompt, conversation_history, user_message, temperature, max_tokens, use_grounding)
+        result = await self.ask_detailed(
+            system_prompt, conversation_history, user_message, temperature, max_tokens, use_grounding
+        )
         return result.text if result.status == "ok" else None
 
-    async def _use_fallback(self, system_prompt: str, conversation_history: List[Dict[str, str]],
-                            user_message: str, temperature: float, max_tokens: int) -> AIResponse:
-        if self.fallback and self.fallback.is_configured():
-            result = await self.fallback.ask(system_prompt, conversation_history, user_message, temperature, max_tokens)
-            if result.status == "ok":
-                logger.info("[AI] Gemini unavailable — replied via OpenRouter fallback")
-            return result
-        return AIResponse("", "quota")
-
-    async def ask_detailed(self, system_prompt: str, conversation_history: List[Dict[str, str]], user_message: str, temperature: float = 1.0, max_tokens: int = 3000, use_grounding: Optional[bool] = None) -> AIResponse:
-        """Single AI call with explicit refusal/error separation and real sources."""
-        if not self._ready:
-            return await self._use_fallback(system_prompt, conversation_history, user_message, temperature, max_tokens)
-        if self.is_rate_limited():
-            return await self._use_fallback(system_prompt, conversation_history, user_message, temperature, max_tokens)
-        try:
-            contents = []
-            for entry in conversation_history:
-                role = "user" if entry["role"] == "user" else "model"
-                text = entry["content"]
-                if role == "user" and entry.get("user_name"): text = f"[{entry['user_name']}]: {text}"
-                contents.append(genai_types.Content(role=role, parts=[genai_types.Part(text=text)]))
-            contents.append(genai_types.Content(role="user", parts=[genai_types.Part(text=user_message)]))
-
-            config_kwargs = {"system_instruction": system_prompt, "temperature": temperature, "max_output_tokens": max_tokens}
-            should_ground = WEB_SEARCH_ENABLED and (use_grounding if use_grounding is not None else self.enable_grounding)
-            if should_ground:
-                config_kwargs["tools"] = [genai_types.Tool(google_search=genai_types.GoogleSearch())]
-
-            config = genai_types.GenerateContentConfig(**config_kwargs)
-            response = await self._client.aio.models.generate_content(model=self.model, contents=contents, config=config)
-            sources = extract_grounding_sources(response)
-
-            finish_reason = ""
-            block_reason = ""
-            try:
-                candidates = getattr(response, "candidates", None) or []
-                if candidates:
-                    finish_reason = str(getattr(candidates[0], "finish_reason", "") or "")
-                feedback = getattr(response, "prompt_feedback", None)
-                if feedback is not None:
-                    block_reason = str(getattr(feedback, "block_reason", "") or "")
-            except Exception:
-                pass
-
-            upper = f"{finish_reason} {block_reason}".upper()
-            blocked = "SAFETY" in upper or "BLOCK" in upper or "RECITATION" in upper
-            text = getattr(response, "text", None) or ""
-
-            if blocked or self._is_refusal_text(text):
-                return AIResponse("", "refusal", sources)
-            if not text.strip():
-                logger.warning("[GEMINI] empty response")
-                return AIResponse("", "error", sources)
-            return AIResponse(text.strip(), "ok", sources)
-        except Exception as e:
-            if self._is_quota_error(e):
-                self._enter_cooldown()
-                return await self._use_fallback(system_prompt, conversation_history, user_message, temperature, max_tokens)
-            logger.error(f"[GEMINI] ask failed: {type(e).__name__}: {e}")
-            return AIResponse("", "error")
-
     async def get_embedding(self, text: str) -> Optional[List[float]]:
-        if not self._ready or self.is_rate_limited():
-            return None
-        try:
-            result = await self._client.aio.models.embed_content(
-                model=EMBEDDING_MODEL,
-                contents=text,
-                config=genai_types.EmbedContentConfig(
-                    output_dimensionality=768
-                )
-            )
-            if result.embeddings and len(result.embeddings) > 0:
-                return result.embeddings[0].values
-            return None
-        except Exception as e:
-            if self._is_quota_error(e):
-                self._enter_cooldown()
-                return None
-            logger.error(f"[GEMINI] embedding failed: {type(e).__name__}: {e}")
-            return None
-            result = await self._client.aio.models.embed_content(model=EMBEDDING_MODEL, contents=text)
-            if result.embeddings and len(result.embeddings) > 0: return result.embeddings[0].values
-            return None
-        except Exception as e:
-            logger.error(f"[GEMINI] embedding failed: {type(e).__name__}"); return None
+        """Embeddings are delegated to the optional Gemini client (Groq has none)."""
+        return await self.embedding_client.get_embedding(text)
 
-    async def ask_vision(self, system_prompt: str, text: str, image_bytes: bytes, mime_type: str = "image/jpeg") -> Optional[str]:
-        if not self._ready or self.is_rate_limited(): return None
-        try:
-            contents = [genai_types.Part.from_text(text=text), genai_types.Part.from_bytes(data=image_bytes, mime_type=mime_type)]
-            config = genai_types.GenerateContentConfig(system_instruction=system_prompt, temperature=0.7, max_output_tokens=1000)
-            response = await self._client.aio.models.generate_content(model=self.model, contents=contents, config=config)
-            return response.text.strip() if response.text else None
-        except Exception as e:
-            if self._is_quota_error(e):
-                self._enter_cooldown()
-                return None
-            logger.error(f"[GEMINI] vision failed: {type(e).__name__}"); return None
+    async def ask_vision(self, system_prompt: str, text: str, image_bytes: bytes,
+                         mime_type: str = "image/jpeg") -> Optional[str]:
+        if not image_bytes:
+            return None
+        mime = mime_type or "image/jpeg"
+        encoded = base64.b64encode(image_bytes).decode("ascii")
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": text or "حلل هذه الصورة"},
+                    {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}},
+                ],
+            },
+        ]
+        result = await self._chat_completion(messages, temperature=0.7, max_tokens=1000, label="vision")
+        return result.text if result.status == "ok" else None
 
     async def extract_facts(self, user_message: str, bot_reply: str) -> List[Dict[str, Any]]:
-        if not self._ready or self.is_rate_limited(): return []
+        prompt = (
+            f"رسالة المستخدم:\n{user_message}\n\nرد البوت:\n{bot_reply}\n\n"
+            "استخرج الحقائق الشخصية عن المستخدم فقط."
+        )
+        messages = [
+            {"role": "system", "content": self.FACT_EXTRACTION_SYSTEM},
+            {"role": "user", "content": prompt},
+        ]
+        result = await self._chat_completion(
+            messages, temperature=0.1, max_tokens=500, label="facts",
+            response_format={"type": "json_object"},
+        )
+        if result.status != "ok":
+            return []
         try:
-            prompt = f"رسالة المستخدم:\n{user_message}\n\nرد البوت:\n{bot_reply}\n\nاستخرج الحقائق الشخصية عن المستخدم فقط."
-            config = genai_types.GenerateContentConfig(system_instruction=self.FACT_EXTRACTION_SYSTEM, temperature=0.1, max_output_tokens=500, response_mime_type="application/json")
-            response = await self._client.aio.models.generate_content(model=self.model, contents=[genai_types.Content(role="user", parts=[genai_types.Part(text=prompt)])], config=config)
-            text = (getattr(response, "text", "") or "").strip()
-            text = re.sub(r'^```(?:json)?\s*', '', text); text = re.sub(r'\s*```$', '', text)
-            data = json.loads(text); facts = data.get("facts", [])
-            if not isinstance(facts, list): return []
+            text = re.sub(r'^```(?:json)?\s*', '', result.text)
+            text = re.sub(r'\s*```$', '', text)
+            match = re.search(r"\{.*\}", text, re.S)
+            if match:
+                text = match.group(0)
+            data = json.loads(text)
+            facts = data.get("facts", [])
+            if not isinstance(facts, list):
+                return []
             clean = []
             for f in facts[:8]:
-                if not isinstance(f, dict): continue
-                k = str(f.get("key", "")).strip().lower()[:60]; v = str(f.get("value", "")).strip()[:300]
-                if not k or not v: continue
-                if self._looks_like_secret(v): continue
-                try: conf = float(f.get("confidence", 0.8))
-                except Exception: conf = 0.8
+                if not isinstance(f, dict):
+                    continue
+                k = str(f.get("key", "")).strip().lower()[:60]
+                v = str(f.get("value", "")).strip()[:300]
+                if not k or not v:
+                    continue
+                if self._looks_like_secret(v):
+                    continue
+                try:
+                    conf = float(f.get("confidence", 0.8))
+                except Exception:
+                    conf = 0.8
                 clean.append({"key": k, "value": v, "confidence": max(0.1, min(1.0, conf))})
             return clean
-        except Exception as e:
-            if self._is_quota_error(e):
-                self._enter_cooldown()
+        except Exception:
+            logger.warning("[GROQ] Fact extraction returned non-JSON; ignoring")
             return []
 
     @staticmethod
     def _looks_like_secret(text: str) -> bool:
         markers = ["api_key", "apikey", "token", "bearer ", "password", "secret", "authorization:", "-----begin", "ssh-rsa", "sk-", "xoxb-", "ghp_"]
-        if any(m in text.lower() for m in markers): return True
-        if re.search(r'\b(?:\d[ -]?){13,19}\b', text): return True
+        if any(m in text.lower() for m in markers):
+            return True
+        if re.search(r'\b(?:\d[ -]?){13,19}\b', text):
+            return True
         return False
 
 # ============================================================
@@ -2764,7 +2934,7 @@ class ZaboorBot(commands.Bot):
         intents.message_content = True; intents.members = True; intents.guilds = True; intents.moderation = True
         super().__init__(command_prefix="!", intents=intents)
 
-        self.ai_client = GeminiClient()
+        self.ai_client = GroqClient()
         self.refusal_responder = RefusalResponder()
         self.memory = ConversationMemory()
         self.mood_manager = MoodManager()
@@ -2818,8 +2988,8 @@ class ZaboorBot(commands.Bot):
 
     async def on_ready(self):
         logger.info(f"✅ {BOT_NAME} is online as {self.user} (ID: {self.user.id})")
-        logger.info(f"Gemini model: {GEMINI_MODEL}"); logger.info(f"👤 Creator: {CREATOR_NAME} ({CREATOR_DISCORD_USERNAME})"); logger.info(f"🏠 Server: {SERVER_NAME}")
-        logger.info(f"🔑 Gemini configured: {'yes' if self.ai_client.is_configured() else 'no'}")
+        logger.info(f"AI provider: GroqCloud | model: {GROQ_MODEL}"); logger.info(f"👤 Creator: {CREATOR_NAME} ({CREATOR_DISCORD_USERNAME})"); logger.info(f"🏠 Server: {SERVER_NAME}")
+        logger.info(f"🔑 Groq configured: {'yes' if self.ai_client.is_configured() else 'no'}")
         await self.change_presence(activity=discord.CustomActivity(name="Idle", emoji="🎮"))
         self.mood_manager.set_bot_user_id(self.user.id); self.mood_manager.set_bot(self)
 
@@ -3777,6 +3947,7 @@ class ZaboorBot(commands.Bot):
                 max_tokens=500, use_grounding=False
             ) or session.question
             sections = deep_search_report_sections()
+            grounding_available = bool(getattr(self.ai_client, "supports_web_grounding", False))
             prompt = (
                 f"Conduct a careful deep research report.\nTopic: {session.topic}\n"
                 f"Main question: {session.question}\nFocus: {session.focus}\n"
@@ -3787,6 +3958,11 @@ class ZaboorBot(commands.Bot):
                 "Structure the answer with these sections: " + ", ".join(sections) + ". "
                 "Answer in the user's language, naturally and without formal greetings."
             )
+            if not grounding_available:
+                prompt += (
+                    "\nIMPORTANT: no web search tool is available in this deployment. "
+                    "Do not claim you searched, do not invent URLs, and mark anything uncertain clearly."
+                )
             result = await self.ai_client.ask_detailed(
                 system_prompt="You are a careful research assistant. Never fabricate sources.",
                 conversation_history=[], user_message=prompt,

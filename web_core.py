@@ -3,9 +3,10 @@
 """
 Pure web-search helpers for Za3bour.
 
-The real search is performed by Gemini's Google Search grounding tool. This
-module decides *when* to enable it and formats the groundable sources that the
-provider actually returned — it never invents a URL or a title.
+Search grounding is provider-specific. This module decides *when* a search
+would help and formats the sources that the provider actually returned - it
+never invents a URL or a title. When the active provider has no search tool,
+callers answer normally and show an honest "no reliable source" notice.
 """
 
 from __future__ import annotations

@@ -3,5 +3,16 @@ user_profiles.json
 config.json
 private_channels.txt
 moderation_log.json
+anti_nuke_log.json
 __pycache__/
 *.pyc
+
+# Local archives / notes that may contain secrets or user data
+مستند نصي جديد.txt
+نسخة.txt
+نسخة 2.txt
+تعديلات.txt
+‏‏تعديلات - 2.txt
+مجلد جديد/
+*.log
+*.zip

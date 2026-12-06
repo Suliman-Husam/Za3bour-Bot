@@ -23,7 +23,8 @@ PROJECT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_DIR))
 
 os.environ.setdefault("DISCORD_TOKEN", "dummy.token.for.tests")
-os.environ.setdefault("GEMINI_API_KEY", "dummy-key-for-tests")
+os.environ.setdefault("GROQ_API_KEY", "dummy-groq-key-for-tests")
+os.environ.setdefault("GROQ_MODEL", "qwen/qwen3.8-27b")
 
 import activity_core as ac  # noqa: E402
 import memory_core as mc  # noqa: E402
@@ -175,6 +176,59 @@ class FakeMessage:
         self.author = FakeAuthor(author_id, display_name)
 
 
+# --- Groq SDK doubles -------------------------------------------------
+class FakeChoice:
+    def __init__(self, content):
+        self.message = type("Msg", (), {"content": content})()
+
+
+class FakeCompletion:
+    def __init__(self, content):
+        self.choices = [FakeChoice(content)]
+
+
+class FakeCompletions:
+    def __init__(self, outcomes):
+        self.outcomes = list(outcomes)
+        self.calls = []
+
+    async def create(self, **kwargs):
+        self.calls.append(kwargs)
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+
+class FakeGroqSDK:
+    def __init__(self, outcomes):
+        self.completions = FakeCompletions(outcomes)
+        self.chat = type("Chat", (), {"completions": self.completions})()
+
+
+class FakeHTTPResponse:
+    def __init__(self, status_code=400, headers=None):
+        self.status_code = status_code
+        self.headers = headers or {}
+
+
+class FakeAPIError(Exception):
+    def __init__(self, message, status_code=400, headers=None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.response = FakeHTTPResponse(status_code, headers)
+
+
+def groq_client_with(outcomes):
+    """Build a real GroqClient but swap the network SDK for a scripted double."""
+    client = bot_module.GroqClient()
+    client._ready = True
+    client._cooldown_until = 0.0
+    sdk = FakeGroqSDK(outcomes)
+    client._client = sdk
+    return client, sdk
+
+
 class NewBot:
     """Helper that always builds a fresh bot with a chosen DB double."""
 
@@ -231,9 +285,9 @@ class LaraMemoryRegression(unittest.IsolatedAsyncioTestCase):
 
 class UnitTests(unittest.IsolatedAsyncioTestCase):
     async def test_refusal_and_technical_failures_are_separate(self):
-        self.assertTrue(bot_module.GeminiClient._is_refusal_text("I can't help with that."))
-        self.assertTrue(bot_module.GeminiClient._is_refusal_text("ما بقدر ساعدك بهالطلب"))
-        self.assertFalse(bot_module.GeminiClient._is_refusal_text("Elden Ring لعبة حلوة"))
+        self.assertTrue(bot_module.GroqClient._is_refusal_text("I can't help with that."))
+        self.assertTrue(bot_module.GroqClient._is_refusal_text("ما بقدر ساعدك بهالطلب"))
+        self.assertFalse(bot_module.GroqClient._is_refusal_text("Elden Ring لعبة حلوة"))
         responder = bot_module.RefusalResponder()
         refusal = responder.refusal_message()
         technical = responder.technical_message()
@@ -270,30 +324,125 @@ class UnitTests(unittest.IsolatedAsyncioTestCase):
         reply = bot_module.build_ai_reply(result, False, lambda t: t, bot.refusal_responder)
         self.assertIn(reply, bot_module.QUOTA_LINES)
 
-    async def test_openrouter_fallback_loads_keys_from_env_only(self):
-        with mock.patch.dict(os.environ, {
-            "OPENROUTER_API_KEY": "dummy-primary",
-            "OPENROUTER_API_KEY_1": "dummy-secondary",
-            "OPENROUTER_API_KEY_2": "dummy-primary",
-        }, clear=False):
-            client = bot_module.OpenRouterClient()
+    async def test_groq_uses_environment_configuration(self):
+        client = bot_module.GroqClient()
         self.assertTrue(client.is_configured())
-        self.assertEqual(len(client.keys), 2, "duplicate keys must not create extra clients")
-        index, chosen = client._pick_client()
-        self.assertIn(index, (0, 1))
-        self.assertIsNotNone(chosen)
-        client._cooldown[index] = 9999999999.0
-        self.assertTrue(client._is_quota_error(RuntimeError("429 quota exceeded")))
-        self.assertFalse(client._is_quota_error(RuntimeError("connection reset")))
+        self.assertEqual(client.model, bot_module.GROQ_MODEL)
+        self.assertEqual(client.base_url, bot_module.GROQ_BASE_URL)
+        source = (PROJECT_DIR / "bot.py").read_text(encoding="utf-8")
+        self.assertIn('os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")', source)
+        self.assertIn('os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1")', source)
+        self.assertNotIn("gsk_", source, "no real Groq key may be hardcoded")
 
-    async def test_no_fallback_without_api_keys(self):
-        with mock.patch.dict(os.environ, {
-            "OPENROUTER_API_KEY": "", "OPENROUTER_API_KEY_1": "",
-        }, clear=False):
-            client = bot_module.OpenRouterClient()
+    async def test_groq_without_key_is_not_configured(self):
+        with mock.patch.object(bot_module, "GROQ_API_KEY", ""):
+            client = bot_module.GroqClient()
         self.assertFalse(client.is_configured())
-        result = await client.ask("sys", [], "hello")
+        result = await client.ask_detailed("sys", [], "hello")
         self.assertEqual(result.status, "error")
+
+    async def test_groq_message_structure_preserves_roles(self):
+        messages = bot_module.GroqClient._build_messages(
+            "system prompt",
+            [
+                {"role": "user", "content": "hi", "user_name": "Lara"},
+                {"role": "assistant", "content": "hello"},
+            ],
+            "now",
+        )
+        self.assertEqual([m["role"] for m in messages], ["system", "user", "assistant", "user"])
+        self.assertEqual(messages[1]["content"], "[Lara]: hi")
+
+    async def test_groq_success_sends_expected_parameters(self):
+        client, sdk = groq_client_with([FakeCompletion("مرحبا من Groq")])
+        result = await client.ask_detailed(
+            "sys", [{"role": "user", "content": "hi"}], "hello",
+            temperature=0.4, max_tokens=123,
+        )
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.text, "مرحبا من Groq")
+        call = sdk.completions.calls[0]
+        self.assertEqual(call["model"], "qwen/qwen3.8-27b")
+        self.assertEqual(call["temperature"], 0.4)
+        self.assertEqual(call["max_completion_tokens"], 123)
+        self.assertFalse(call["stream"])
+        self.assertEqual(call["messages"][-1], {"role": "user", "content": "hello"})
+
+    async def test_groq_retries_rate_limit_then_succeeds(self):
+        client, sdk = groq_client_with([
+            FakeAPIError("rate limit", 429, {"retry-after": "0"}),
+            FakeCompletion("ok after retry"),
+        ])
+        result = await client.ask_detailed("sys", [], "hello")
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.text, "ok after retry")
+        self.assertEqual(len(sdk.completions.calls), 2)
+
+    async def test_groq_rate_limit_exhausted_returns_quota(self):
+        with mock.patch.object(bot_module, "GROQ_MAX_RETRIES", 0):
+            client, _ = groq_client_with([FakeAPIError("rate limit", 429, {"retry-after": "0"})])
+            result = await client.ask_detailed("sys", [], "hello")
+        self.assertEqual(result.status, "quota")
+
+    async def test_groq_timeout_returns_error(self):
+        with mock.patch.object(bot_module, "GROQ_MAX_RETRIES", 0):
+            client, _ = groq_client_with([asyncio.TimeoutError()])
+            result = await client.ask_detailed("sys", [], "hello")
+        self.assertEqual(result.status, "error")
+
+    async def test_groq_auth_and_model_errors_do_not_retry(self):
+        for error in (FakeAPIError("invalid api key", 401), FakeAPIError("model not found", 404)):
+            client, sdk = groq_client_with([error])
+            result = await client.ask_detailed("sys", [], "hello")
+            self.assertEqual(result.status, "error")
+            self.assertEqual(len(sdk.completions.calls), 1)
+
+    async def test_groq_context_length_trims_history_and_retries(self):
+        client, sdk = groq_client_with([
+            FakeAPIError("maximum context length exceeded", 400),
+            FakeCompletion("trimmed ok"),
+        ])
+        history = [
+            {"role": "user" if i % 2 == 0 else "assistant", "content": f"m{i}"}
+            for i in range(10)
+        ]
+        result = await client.ask_detailed("sys", history, "now")
+        self.assertEqual(result.status, "ok")
+        self.assertLess(
+            len(sdk.completions.calls[1]["messages"]),
+            len(sdk.completions.calls[0]["messages"]),
+        )
+
+    async def test_groq_refusal_is_not_a_technical_error(self):
+        client, _ = groq_client_with([FakeCompletion("I can't help with that.")])
+        result = await client.ask_detailed("sys", [], "hello")
+        self.assertEqual(result.status, "refusal")
+
+    async def test_groq_vision_message_shape(self):
+        client, sdk = groq_client_with([FakeCompletion("صورة فيها قطة")])
+        answer = await client.ask_vision("sys", "شو بالصورة", b"\x89PNG", "image/png")
+        self.assertEqual(answer, "صورة فيها قطة")
+        content = sdk.completions.calls[0]["messages"][1]["content"]
+        self.assertEqual(content[0]["type"], "text")
+        self.assertTrue(content[1]["image_url"]["url"].startswith("data:image/png;base64,"))
+
+    async def test_groq_fact_extraction_parses_json_and_filters_secrets(self):
+        payload = (
+            '{"facts": ['
+            '{"key": "name", "value": "Lara", "confidence": 0.9},'
+            '{"key": "api", "value": "sk-secret-value", "confidence": 0.9}'
+            ']}'
+        )
+        client, _ = groq_client_with([FakeCompletion(payload)])
+        facts = await client.extract_facts("انا لارا", "اهلا")
+        self.assertEqual(len(facts), 1)
+        self.assertEqual(facts[0], {"key": "name", "value": "Lara", "confidence": 0.9})
+
+    async def test_embeddings_are_optional_and_absent_without_gemini_key(self):
+        with mock.patch.object(bot_module, "GEMINI_API_KEY", None):
+            embedding = bot_module.EmbeddingClient()
+        self.assertFalse(embedding.is_configured())
+        self.assertIsNone(await embedding.get_embedding("hello"))
 
     async def test_mood_images_match_current_state(self):
         cases = {
@@ -420,8 +569,15 @@ class UnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("make_interval", db_source)
         self.assertIn("INTERVAL '1 hour'", db_source)
         self.assertNotIn("sk-or-v1-", bot_source)
-        self.assertIn("OPENROUTER_API_KEY", bot_source)
-        self.assertIn('"/" not in OPENROUTER_MODEL', bot_source)
+        self.assertNotIn("OPENROUTER_API_KEY", bot_source)
+        self.assertNotIn("class GeminiClient", bot_source)
+        self.assertIn("class GroqClient", bot_source)
+        self.assertIn("GROQ_API_KEY", bot_source)
+        self.assertIn("api.groq.com/openai/v1", bot_source)
+        env_example = (PROJECT_DIR / ".env.example").read_text(encoding="utf-8")
+        for key in ("GROQ_API_KEY", "GROQ_MODEL", "GROQ_BASE_URL", "GROQ_REQUEST_TIMEOUT"):
+            self.assertIn(key, env_example)
+        self.assertNotIn("gsk_", env_example)
 
 
 if __name__ == "__main__":

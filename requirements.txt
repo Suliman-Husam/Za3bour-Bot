@@ -1,7 +1,9 @@
 discord.py>=2.3.0
 python-dotenv>=1.0.0
+# OpenAI-compatible client used to talk to GroqCloud
 openai>=1.0.0
 asyncpg
+# Optional: embeddings for RAG only (Groq has no embeddings endpoint)
 google-genai>=1.0.0
 pgvector
 Pillow

@@ -1,5 +1,9 @@
 # Za3bour AI — V7 Development Report
 
+> **Note:** the AI provider has since migrated from Gemini/OpenRouter to
+> **GroqCloud** (`qwen/qwen3.8-27b`). See `README_GROQ_MIGRATION.md` for the
+> current setup. This file is kept as the historical V7 report.
+
 ## 1. What changed
 
 | Area | Change |
