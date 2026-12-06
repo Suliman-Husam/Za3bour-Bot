@@ -213,10 +213,11 @@ class FakeHTTPResponse:
 
 
 class FakeAPIError(Exception):
-    def __init__(self, message, status_code=400, headers=None):
+    def __init__(self, message, status_code=400, headers=None, body=None):
         super().__init__(message)
         self.status_code = status_code
         self.response = FakeHTTPResponse(status_code, headers)
+        self.body = body
 
 
 def groq_client_with(outcomes):
@@ -227,6 +228,11 @@ def groq_client_with(outcomes):
     sdk = FakeGroqSDK(outcomes)
     client._client = sdk
     return client, sdk
+
+
+def groq_client_for_model(model, outcomes):
+    with mock.patch.object(bot_module, "GROQ_MODEL", model):
+        return groq_client_with(outcomes)
 
 
 class NewBot:
@@ -332,7 +338,7 @@ class UnitTests(unittest.IsolatedAsyncioTestCase):
         source = (PROJECT_DIR / "bot.py").read_text(encoding="utf-8")
         self.assertIn('os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b")', source)
         self.assertIn('os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1")', source)
-        self.assertNotIn("gsk_", source, "no real Groq key may be hardcoded")
+        self.assertNotRegex(source, r"gsk_[0-9A-Za-z]{20,}", "no real Groq key may be hardcoded")
 
     async def test_groq_without_key_is_not_configured(self):
         with mock.patch.object(bot_module, "GROQ_API_KEY", ""):
@@ -444,6 +450,134 @@ class UnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(embedding.is_configured())
         self.assertIsNone(await embedding.get_embedding("hello"))
 
+    async def test_gpt_oss_payload_drops_unsupported_reasoning_params(self):
+        client, sdk = groq_client_for_model("openai/gpt-oss-120b", [FakeCompletion("ok")])
+        result = await client.ask_detailed("sys", [], "hello")
+        self.assertEqual(result.status, "ok")
+        call = sdk.completions.calls[0]
+        self.assertEqual(call["model"], "openai/gpt-oss-120b")
+        # GPT-OSS supports neither reasoning_effort=none nor reasoning_format.
+        self.assertNotIn("extra_body", call)
+        self.assertLessEqual(call["max_completion_tokens"], 65536)
+
+    async def test_qwen_payload_keeps_supported_reasoning_params(self):
+        client, sdk = groq_client_for_model("qwen/qwen3.8-27b", [FakeCompletion("ok")])
+        await client.ask_detailed("sys", [], "hello")
+        extra = sdk.completions.calls[0]["extra_body"]
+        self.assertEqual(extra["reasoning_effort"], "none")
+        self.assertEqual(extra["reasoning_format"], "hidden")
+        self.assertNotIn("include_reasoning", extra)
+
+    async def test_model_switch_needs_no_code_change(self):
+        for model, keeps_format in (
+            ("openai/gpt-oss-120b", False),
+            ("qwen/qwen3.8-27b", True),
+        ):
+            client, sdk = groq_client_for_model(model, [FakeCompletion("ok")])
+            self.assertEqual(client.model, model)
+            await client.ask_detailed("sys", [], "hi")
+            call = sdk.completions.calls[0]
+            self.assertEqual(call["model"], model)
+            self.assertEqual(
+                "reasoning_format" in (call.get("extra_body") or {}), keeps_format
+            )
+
+    async def test_unknown_model_gets_conservative_payload(self):
+        client, sdk = groq_client_for_model("vendor/future-model", [FakeCompletion("ok")])
+        await client.ask_detailed("sys", [], "hello", max_tokens=3000)
+        call = sdk.completions.calls[0]
+        self.assertEqual(call["model"], "vendor/future-model")
+        self.assertNotIn("extra_body", call)
+        self.assertNotIn("response_format", call)
+        self.assertEqual(call["max_completion_tokens"], 3000)
+
+    async def test_unknown_model_capabilities_can_be_extended_by_env(self):
+        override = (
+            '{"vendor/future-model": {"supports_vision": true, '
+            '"reasoning_effort_values": ["low"], "max_completion_tokens": 8192}}'
+        )
+        with mock.patch.object(bot_module, "GROQ_MODEL_PROFILES", override):
+            adapter = bot_module.GroqModelAdapter("vendor/future-model")
+        caps = adapter.capabilities
+        self.assertTrue(caps.supports_vision)
+        self.assertEqual(caps.reasoning_effort_values, ("low",))
+        self.assertEqual(caps.max_completion_tokens, 8192)
+
+    async def test_invalid_request_retries_once_with_corrected_payload(self):
+        body = {"error": {
+            "message": "Unsupported parameter: reasoning_format",
+            "type": "invalid_request_error", "param": "reasoning_format",
+        }}
+        client, sdk = groq_client_for_model("qwen/qwen3.8-27b", [
+            FakeAPIError("Unsupported parameter: reasoning_format", 400, body=body),
+            FakeCompletion("fixed"),
+        ])
+        result = await client.ask_detailed("sys", [], "hello")
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(len(sdk.completions.calls), 2)
+        self.assertNotIn("reasoning_format", sdk.completions.calls[1].get("extra_body") or {})
+
+    async def test_error_details_are_logged_and_redacted(self):
+        fake_key = "gsk_" + "a" * 24
+        body = {"error": {
+            "message": f"Unsupported value: reasoning_format for key {fake_key}",
+            "type": "invalid_request_error", "param": "reasoning_format",
+            "code": "unsupported_parameter",
+        }}
+        with mock.patch.object(bot_module, "GROQ_MAX_RETRIES", 0):
+            client, _ = groq_client_for_model("openai/gpt-oss-120b", [
+                FakeAPIError("bad request", 400, body=body),
+            ])
+            with self.assertLogs("bot", level="WARNING") as captured:
+                result = await client.ask_detailed("sys", [], "hello")
+        self.assertEqual(result.status, "error")
+        logs = "\n".join(captured.output)
+        self.assertIn("reasoning_format", logs)
+        self.assertIn("invalid_request_error", logs)
+        self.assertIn("[REDACTED_GROQ_KEY]", logs)
+        self.assertNotIn(fake_key, logs)
+        self.assertNotIn("hello", logs)
+
+    async def test_gpt_oss_facts_keeps_json_mode(self):
+        client, sdk = groq_client_for_model(
+            "openai/gpt-oss-120b", [FakeCompletion('{"facts": []}')]
+        )
+        await client.extract_facts("hi", "hello")
+        call = sdk.completions.calls[0]
+        self.assertEqual(call["response_format"], {"type": "json_object"})
+        self.assertNotIn("extra_body", call)
+
+    async def test_unknown_model_facts_drops_json_mode(self):
+        client, sdk = groq_client_for_model(
+            "vendor/future-model", [FakeCompletion("{}")]
+        )
+        await client.extract_facts("hi", "hello")
+        self.assertNotIn("response_format", sdk.completions.calls[0])
+
+    async def test_gpt_oss_vision_is_skipped_safely(self):
+        client, sdk = groq_client_for_model("openai/gpt-oss-120b", [])
+        self.assertFalse(client.supports_vision())
+        self.assertIsNone(await client.ask_vision("sys", "text", b"img", "image/png"))
+        self.assertEqual(sdk.completions.calls, [])
+
+    async def test_temperature_and_max_tokens_are_clamped(self):
+        client, sdk = groq_client_for_model("openai/gpt-oss-120b", [FakeCompletion("ok")])
+        await client.ask_detailed("sys", [], "hello", temperature=9.0, max_tokens=999999)
+        call = sdk.completions.calls[0]
+        self.assertEqual(call["temperature"], 2.0)
+        self.assertEqual(call["max_completion_tokens"], 65536)
+
+    async def test_payload_summary_contains_no_message_text(self):
+        adapter = bot_module.GroqModelAdapter("qwen/qwen3.8-27b")
+        payload = adapter.build_payload(
+            [{"role": "user", "content": "TOP SECRET USER TEXT"}],
+            temperature=0.5, max_completion_tokens=100,
+        )
+        summary = adapter.summarize_payload(payload)
+        self.assertNotIn("TOP SECRET USER TEXT", summary)
+        self.assertIn("messages=1", summary)
+        self.assertIn("max_completion_tokens=100", summary)
+
     async def test_mood_images_match_current_state(self):
         cases = {
             "normal": "mood/normal.png", "happy": "mood/happy.png",
@@ -519,7 +653,7 @@ class UnitTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(2 <= words <= 4, f"bad label: {label}")
 
     async def test_knowledge_rejects_secret_like_values(self):
-        self.assertTrue(mc.looks_like_secret("sk-or-v1-abcdefghijklmnop"))
+        self.assertTrue(mc.looks_like_secret("sk-or-v1-" + "a" * 16))
         self.assertTrue(mc.looks_like_secret("my api key is 1234"))
         self.assertFalse(mc.looks_like_secret("السيرفر فيه قناة ألعاب عامة"))
 
@@ -568,7 +702,7 @@ class UnitTests(unittest.IsolatedAsyncioTestCase):
         # PostgreSQL has no make_interval(hours => double precision) overload.
         self.assertNotIn("make_interval", db_source)
         self.assertIn("INTERVAL '1 hour'", db_source)
-        self.assertNotIn("sk-or-v1-", bot_source)
+        self.assertNotRegex(bot_source, r"sk-or-v1-[0-9A-Za-z]{16,}")
         self.assertNotIn("OPENROUTER_API_KEY", bot_source)
         self.assertNotIn("class GeminiClient", bot_source)
         self.assertIn("class GroqClient", bot_source)
@@ -577,7 +711,7 @@ class UnitTests(unittest.IsolatedAsyncioTestCase):
         env_example = (PROJECT_DIR / ".env.example").read_text(encoding="utf-8")
         for key in ("GROQ_API_KEY", "GROQ_MODEL", "GROQ_BASE_URL", "GROQ_REQUEST_TIMEOUT"):
             self.assertIn(key, env_example)
-        self.assertNotIn("gsk_", env_example)
+        self.assertNotRegex(env_example, r"gsk_[0-9A-Za-z]{20,}")
 
 
 if __name__ == "__main__":
