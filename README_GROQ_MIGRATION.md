@@ -3,7 +3,9 @@
 ## Summary (ملخص)
 
 Za3bour now runs its AI on **GroqCloud** using the OpenAI-compatible endpoint.
-The model is **`qwen/qwen3.8-27b`**, configurable through `GROQ_MODEL`.
+The model is chosen by **`GROQ_MODEL`** (default `qwen/qwen3.8-27b`; for example
+`openai/gpt-oss-120b` is also supported). Changing the model requires only an
+environment change on Render - no Python edit.
 
 Za3bour's personality, rules, system prompt, conversation memory, user
 profiles, mood, lifestyle, moderation, anti-nuke and slash commands were not
@@ -74,6 +76,45 @@ these paths. All call sites kept their existing signatures and behaviour.
   A dedicated embeddings provider can replace it later without touching the
   rest of the bot.
 
+## Universal model compatibility
+
+`GroqModelAdapter` builds every request from a capability profile instead of
+assuming that all Groq models accept the same parameters.
+
+| Model family | Reasoning effort | `reasoning_format` | Vision | JSON object | Max output |
+|---|---|---|---|---|---|
+| Qwen (`qwen/...`) | `none`, `default`, `low`, `medium`, `high` | yes | yes | yes | 16,384 |
+| GPT-OSS (`openai/gpt-oss-...`) | `low`, `medium`, `high` | **no** | no | yes | 65,536 |
+| Unknown / new model | none sent by default | no | no | no | 4,096 |
+
+Rules:
+
+- Known families get their documented capabilities; unknown models get a
+  conservative core payload (`model`, `messages`, `temperature`,
+  `max_completion_tokens`, `stream`) and are never rejected just for being
+  unknown.
+- Optional parameters are dropped per model, never sent blindly. Every drop
+  is logged with the model name and reason.
+- `GROQ_MODEL_PROFILES` is a JSON object that extends or overrides any
+  capability for a new model without code changes, for example:
+  `{"vendor/model": {"supports_vision": true, "reasoning_effort_values": ["low", "high"], "max_completion_tokens": 8192}}`.
+- `response_format` is only sent to models that support JSON mode.
+- Image input is only sent to models that support vision; otherwise the bot
+  explains it in Discord and does not consume the image quota.
+- The model is never switched automatically.
+
+### Why `openai/gpt-oss-120b` returned HTTP 400
+
+The previous payload sent two parameters to every model:
+
+- `reasoning_format=hidden` - documented as **not supported** by GPT-OSS.
+- `reasoning_effort=none` - only supported by Qwen; GPT-OSS accepts
+  `low`/`medium`/`high`.
+
+Both were rejected by Groq before any generation happened (hence the
+instant 400 on `label=chat` and `label=facts`). The adapter now removes both
+for GPT-OSS while keeping them for Qwen.
+
 ## Reliability
 
 `GroqClient` adds:
@@ -105,12 +146,36 @@ Members always receive a natural Shami reply; technical details stay in logs.
 | `GROQ_RETRY_BASE_DELAY` | `1.5` | first backoff delay (seconds) |
 | `GROQ_MAX_RETRY_WAIT` | `30` | upper bound for one wait |
 | `GROQ_RATE_LIMIT_COOLDOWN` | `60` | pause after a rate limit |
-| `GROQ_REASONING_EFFORT` | `none` | `none`, `default`, `low`, `medium`, `high` |
-| `GROQ_REASONING_FORMAT` | `hidden` | keep reasoning out of the reply |
+| `GROQ_REASONING_EFFORT` | `none` | `none`, `default`, `low`, `medium`, `high` (model-dependent) |
+| `GROQ_REASONING_FORMAT` | `hidden` | keep reasoning out of the reply (not sent to GPT-OSS) |
+| `GROQ_INCLUDE_REASONING` | unset | optional flag; never sent with `reasoning_format` |
+| `GROQ_MODEL_PROFILES` | unset | JSON capability overrides for new/unknown models |
+| `GROQ_MAX_OUTPUT_TOKENS` | `65536` | absolute output ceiling (per-model limits are smaller) |
 | `GEMINI_API_KEY` | unset | optional, embeddings only |
 | `EMBEDDING_MODEL` | `text-embedding-004` | embeddings model |
 
 `DISCORD_TOKEN` and `DATABASE_URL` are unchanged. See `.env.example`.
+
+## `.env` parsing warning (line 14)
+
+`python-dotenv could not parse statement starting at line 14` comes from a line
+written as a Windows shell command:
+
+```
+set DISCORD_REDIRECT_URI=...
+```
+
+dotenv expects `KEY=value`, so the key becomes `set DISCORD_REDIRECT_URI`
+(with a space) and the statement is rejected. Remove the leading `set `:
+
+```
+DISCORD_REDIRECT_URI=...
+```
+
+The value itself does not need to change. On Render it is better to set
+`DISCORD_REDIRECT_URI` in the dashboard and keep `.env` out of the repository.
+The local project folder has no `.env`; the warning comes from the deployed
+environment.
 
 ## Tests
 
@@ -124,7 +189,11 @@ The suite covers the existing Za3bour regressions plus the Groq client:
 message structure, request parameters, success, refusal, rate-limit retry,
 rate-limit exhaustion, timeout, authentication/model errors without retries,
 context-length trimming, vision payload shape, fact extraction and the
-optional embedding fallback.
+optional embedding fallback. It also verifies per-model payloads for
+`openai/gpt-oss-120b`, `qwen/qwen3.8-27b` and an unknown model, the one-shot
+400 correction, capability overrides from the environment, and that error
+logs keep Groq's real error details while redacting API keys and message text
+(40 tests, all passing).
 
 Live Groq, Discord and PostgreSQL calls were not run in this environment
 because no API key, Discord token or database is available here. The model ID
