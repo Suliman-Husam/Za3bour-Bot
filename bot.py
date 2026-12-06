@@ -91,7 +91,10 @@ load_dotenv()
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
 
-# === AI provider: GroqCloud (OpenAI-compatible API) ===
+# === AI provider selection: groq | cloudflare ===
+AI_PROVIDER = os.getenv("AI_PROVIDER", "groq").strip().lower() or "groq"
+
+# --- GroqCloud (OpenAI-compatible API) ---
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "qwen/qwen3.8-27b").strip() or "qwen/qwen3.8-27b"
 GROQ_BASE_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1").strip() or "https://api.groq.com/openai/v1"
@@ -113,12 +116,36 @@ GROQ_MODEL_PROFILES = os.getenv("GROQ_MODEL_PROFILES", "").strip()
 # Absolute safety ceiling; each model profile has its own smaller limit.
 GROQ_MAX_OUTPUT_TOKENS = max(1, int(os.getenv("GROQ_MAX_OUTPUT_TOKENS", "65536")))
 
-# Optional embeddings only. Groq has no embeddings endpoint, so RAG
-# embeddings keep using Gemini when GEMINI_API_KEY is configured; otherwise
-# RAG retrieval is skipped gracefully and conversations still run on Groq.
+# --- Cloudflare Workers AI (OpenAI-compatible API) ---
+CLOUDFLARE_API_TOKEN = (os.getenv("CLOUDFLARE_API_TOKEN") or "").strip()
+CLOUDFLARE_ACCOUNT_ID = (os.getenv("CLOUDFLARE_ACCOUNT_ID") or "").strip()
+CLOUDFLARE_MODEL = (os.getenv("CLOUDFLARE_MODEL") or "").strip()
+CLOUDFLARE_BASE_URL = (os.getenv("CLOUDFLARE_BASE_URL") or "").strip()
+if not CLOUDFLARE_BASE_URL and CLOUDFLARE_ACCOUNT_ID:
+    CLOUDFLARE_BASE_URL = (
+        f"https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1"
+    )
+CLOUDFLARE_REQUEST_TIMEOUT = float(os.getenv("CLOUDFLARE_REQUEST_TIMEOUT", "60"))
+CLOUDFLARE_MAX_RETRIES = max(0, int(os.getenv("CLOUDFLARE_MAX_RETRIES", "2")))
+CLOUDFLARE_RETRY_BASE_DELAY = max(0.2, float(os.getenv("CLOUDFLARE_RETRY_BASE_DELAY", "1.5")))
+CLOUDFLARE_MAX_RETRY_WAIT = max(1.0, float(os.getenv("CLOUDFLARE_MAX_RETRY_WAIT", "30")))
+CLOUDFLARE_RATE_LIMIT_COOLDOWN = int(os.getenv("CLOUDFLARE_RATE_LIMIT_COOLDOWN", "60"))
+CLOUDFLARE_MODEL_PROFILES = os.getenv("CLOUDFLARE_MODEL_PROFILES", "").strip()
+# auto | true | false - native /ai/run fallback for models without Chat Completions.
+CLOUDFLARE_USE_RUN_ENDPOINT = os.getenv("CLOUDFLARE_USE_RUN_ENDPOINT", "auto").strip().lower()
+CLOUDFLARE_MAX_OUTPUT_TOKENS = max(1, int(os.getenv("CLOUDFLARE_MAX_OUTPUT_TOKENS", "65536")))
+
+# --- Embeddings (separate from chat; optional) ---
+# Groq has no embeddings endpoint. RAG keeps using Gemini by default; set
+# EMBEDDING_PROVIDER=cloudflare to use Workers AI embeddings instead.
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+EMBEDDING_PROVIDER = os.getenv("EMBEDDING_PROVIDER", "gemini").strip().lower() or "gemini"
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "text-embedding-004")
-EMBEDDING_DIMENSIONS = 768
+CLOUDFLARE_EMBEDDING_MODEL = (
+    os.getenv("CLOUDFLARE_EMBEDDING_MODEL", "@cf/baai/bge-base-en-v1.5") or ""
+).strip()
+EMBEDDING_DIMENSIONS = max(1, int(os.getenv("EMBEDDING_DIMENSIONS", "768")))
+EMBEDDING_RATE_LIMIT_COOLDOWN = int(os.getenv("EMBEDDING_RATE_LIMIT_COOLDOWN", "60"))
 
 # Concurrent Processing Settings
 ZABBOUR_QUEUE_SIZE = int(os.getenv("ZABBOUR_QUEUE_SIZE", "50"))
@@ -200,7 +227,21 @@ BASE_DIR = Path(__file__).resolve().parent
 
 if not DISCORD_TOKEN:
     raise ValueError("❌ DISCORD_TOKEN غير موجود في ملف .env")
-if not GROQ_API_KEY:
+if AI_PROVIDER not in ("groq", "cloudflare"):
+    raise ValueError(
+        f"❌ AI_PROVIDER غير معروف: {AI_PROVIDER!r}. استخدم 'groq' أو 'cloudflare'."
+    )
+if AI_PROVIDER == "cloudflare":
+    _missing = [
+        name for name, value in (
+            ("CLOUDFLARE_API_TOKEN", CLOUDFLARE_API_TOKEN),
+            ("CLOUDFLARE_ACCOUNT_ID", CLOUDFLARE_ACCOUNT_ID),
+            ("CLOUDFLARE_MODEL", CLOUDFLARE_MODEL),
+        ) if not value
+    ]
+    if _missing:
+        raise ValueError("❌ متغيرات Cloudflare ناقصة: " + ", ".join(_missing))
+elif not GROQ_API_KEY:
     raise ValueError("❌ GROQ_API_KEY غير موجود في ملف .env")
 
 # ============================================================
@@ -1728,29 +1769,69 @@ def build_ai_reply(ai_result: AIResponse, use_search: bool, sanitize_fn, respond
 
 
 class EmbeddingClient:
-    """Optional embeddings provider for RAG.
+    """Optional embeddings provider, kept separate from the chat provider.
 
-    Groq exposes no embeddings endpoint. To avoid breaking the existing
-    pgvector memory, embeddings stay on Gemini *only* when GEMINI_API_KEY is
-    configured. Without a key, RAG retrieval is skipped gracefully and every
-    conversation path still runs on Groq.
+    Chat models and embedding models are different systems with different
+    settings. EMBEDDING_PROVIDER selects the embedding backend:
+      - gemini (default): keeps the existing pgvector RAG working;
+      - cloudflare: Workers AI embeddings through its OpenAI-compatible API.
+    Changing the embedding provider changes the vector space, so old stored
+    vectors must be re-generated before similarity search is meaningful.
     """
 
     def __init__(self):
-        self.api_key = GEMINI_API_KEY
+        self.provider = EMBEDDING_PROVIDER
+        self.dimensions = EMBEDDING_DIMENSIONS
         self.model = EMBEDDING_MODEL
         self._client = None
         self._ready = False
         self._cooldown_until = 0.0
-        if _GENAI_AVAILABLE and self.api_key:
-            try:
-                self._client = genai.Client(api_key=self.api_key)
-                self._ready = True
-                logger.info(f"✅ Embedding client ready (provider=Gemini, model={self.model})")
-            except Exception as e:
-                logger.error(f"[EMBEDDING] init failed: {type(e).__name__}")
+        self._cooldown_seconds = EMBEDDING_RATE_LIMIT_COOLDOWN
+
+        if self.provider == "cloudflare":
+            self.model = CLOUDFLARE_EMBEDDING_MODEL
+            if _OPENAI_AVAILABLE and CLOUDFLARE_API_TOKEN and CLOUDFLARE_BASE_URL and self.model:
+                try:
+                    self._client = AsyncOpenAI(
+                        api_key=CLOUDFLARE_API_TOKEN,
+                        base_url=CLOUDFLARE_BASE_URL,
+                        timeout=CLOUDFLARE_REQUEST_TIMEOUT,
+                        max_retries=0,
+                    )
+                    self._ready = True
+                    logger.info(f"✅ Embedding client ready (provider=Cloudflare, model={self.model})")
+                except Exception as e:
+                    logger.error(f"[EMBEDDING] Cloudflare init failed: {type(e).__name__}")
+            else:
+                logger.info(
+                    "[EMBEDDING] Cloudflare embeddings disabled "
+                    "(missing CLOUDFLARE_API_TOKEN/ACCOUNT_ID/model)"
+                )
+        elif self.provider == "gemini":
+            if _GENAI_AVAILABLE and GEMINI_API_KEY:
+                try:
+                    self._client = genai.Client(api_key=GEMINI_API_KEY)
+                    self._ready = True
+                    logger.info(f"✅ Embedding client ready (provider=Gemini, model={self.model})")
+                except Exception as e:
+                    logger.error(f"[EMBEDDING] Gemini init failed: {type(e).__name__}")
+            else:
+                logger.info("[EMBEDDING] Gemini embeddings disabled (no GEMINI_API_KEY/SDK)")
         else:
-            logger.info("[EMBEDDING] disabled (no GEMINI_API_KEY/SDK); RAG retrieval will be skipped")
+            logger.warning(
+                f"[EMBEDDING] Unknown EMBEDDING_PROVIDER={self.provider!r}; embeddings disabled"
+            )
+
+        if self._ready and self.provider == "cloudflare":
+            logger.warning(
+                "[EMBEDDING] Cloudflare embeddings use a different vector space than Gemini; "
+                "existing stored vectors must be regenerated before RAG similarity is meaningful."
+            )
+        if self._ready and self.dimensions != 768:
+            logger.warning(
+                "[EMBEDDING] EMBEDDING_DIMENSIONS=%s but the database column is vector(768); "
+                "RAG writes may fail until they match.", self.dimensions,
+            )
 
     def is_configured(self) -> bool:
         return self._ready
@@ -1761,20 +1842,31 @@ class EmbeddingClient:
     @staticmethod
     def _is_quota_error(exception: Exception) -> bool:
         text = f"{type(exception).__name__} {exception}".lower()
-        return "429" in text or "resource_exhausted" in text or "quota" in text
+        return "429" in text or "resource_exhausted" in text or "quota" in text or "rate limit" in text
 
     def _enter_cooldown(self):
-        self._cooldown_until = time.time() + GROQ_RATE_LIMIT_COOLDOWN
-        logger.warning(f"[EMBEDDING] rate limited; pausing embeddings for {GROQ_RATE_LIMIT_COOLDOWN}s")
+        self._cooldown_until = time.time() + self._cooldown_seconds
+        logger.warning(
+            f"[EMBEDDING] rate limited; pausing embeddings for {self._cooldown_seconds}s"
+        )
 
     async def get_embedding(self, text: str) -> Optional[List[float]]:
         if not self._ready or self.is_rate_limited() or not text:
             return None
         try:
+            if self.provider == "cloudflare":
+                response = await self._client.embeddings.create(model=self.model, input=text)
+                data = getattr(response, "data", None) or []
+                if not data:
+                    return None
+                values = getattr(data[0], "embedding", None)
+                if values is None and isinstance(data[0], dict):
+                    values = data[0].get("embedding")
+                return list(values) if values else None
             result = await self._client.aio.models.embed_content(
                 model=self.model,
                 contents=text,
-                config=genai_types.EmbedContentConfig(output_dimensionality=EMBEDDING_DIMENSIONS),
+                config=genai_types.EmbedContentConfig(output_dimensionality=self.dimensions),
             )
             if result.embeddings and len(result.embeddings) > 0:
                 return result.embeddings[0].values
@@ -1783,17 +1875,17 @@ class EmbeddingClient:
             if self._is_quota_error(e):
                 self._enter_cooldown()
                 return None
-            logger.error(f"[EMBEDDING] failed: {type(e).__name__}")
+            logger.error(f"[EMBEDDING] request failed: {type(e).__name__}")
             return None
 
 
 @dataclass(frozen=True)
-class GroqModelCapabilities:
-    """What a specific GroqCloud model actually accepts.
+class AIModelCapabilities:
+    """What a specific chat model actually accepts.
 
-    The table is a *starting point*, never a closed list: unknown models get a
-    conservative profile and any model can be extended through the
-    GROQ_MODEL_PROFILES environment variable without touching Python.
+    The built-in table is a starting point, never a closed list: unknown
+    models get a conservative profile and any model can be extended through
+    a provider-specific *_MODEL_PROFILES environment variable.
     """
 
     family: str = "unknown"
@@ -1814,7 +1906,11 @@ class GroqModelCapabilities:
         return bool(value) and value in self.reasoning_effort_values
 
 
-_GROQ_PROFILE_QWEN = GroqModelCapabilities(
+# Backwards-compatible name used by earlier code/tests.
+GroqModelCapabilities = AIModelCapabilities
+
+
+_GROQ_PROFILE_QWEN = AIModelCapabilities(
     family="qwen",
     reasoning_effort_values=("none", "default", "low", "medium", "high"),
     supports_reasoning_format=True,
@@ -1830,7 +1926,7 @@ _GROQ_PROFILE_QWEN = GroqModelCapabilities(
     notes="Qwen 3.8 27B: vision, tools, JSON modes, reasoning effort none/default/low/medium/high.",
 )
 
-_GROQ_PROFILE_GPT_OSS = GroqModelCapabilities(
+_GROQ_PROFILE_GPT_OSS = AIModelCapabilities(
     family="gpt-oss",
     reasoning_effort_values=("low", "medium", "high"),
     supports_reasoning_format=False,
@@ -1846,13 +1942,13 @@ _GROQ_PROFILE_GPT_OSS = GroqModelCapabilities(
     notes="GPT-OSS: text only, reasoning low/medium/high; reasoning_format is NOT supported.",
 )
 
-_GROQ_PROFILE_UNKNOWN = GroqModelCapabilities(
+_GROQ_PROFILE_UNKNOWN = AIModelCapabilities(
     family="unknown",
     notes="Unknown model: conservative core parameters only; extend via GROQ_MODEL_PROFILES.",
 )
 
 
-def _builtin_groq_capabilities(model: str) -> GroqModelCapabilities:
+def _builtin_groq_capabilities(model: str) -> AIModelCapabilities:
     value = (model or "").strip().lower()
     if value.startswith("qwen/"):
         return _GROQ_PROFILE_QWEN
@@ -1861,31 +1957,67 @@ def _builtin_groq_capabilities(model: str) -> GroqModelCapabilities:
     return _GROQ_PROFILE_UNKNOWN
 
 
-def _groq_profile_overrides() -> Dict[str, dict]:
+_CF_PROFILE_UNKNOWN = AIModelCapabilities(
+    family="cloudflare-unknown",
+    notes="Unknown Workers AI model: conservative core parameters only; extend via CLOUDFLARE_MODEL_PROFILES.",
+)
+
+_CF_PROFILE_VISION = AIModelCapabilities(
+    family="cloudflare-vision",
+    supports_vision=True,
+    supports_streaming=True,
+    max_completion_tokens=8192,
+    context_window=131072,
+    notes="Vision-capable Workers AI model (detected from its model ID).",
+)
+
+_CF_PROFILE_GPT_OSS = AIModelCapabilities(
+    family="cloudflare-gpt-oss",
+    supports_json_object=True,
+    supports_json_schema=True,
+    supports_tools=True,
+    supports_streaming=True,
+    max_completion_tokens=65536,
+    context_window=131072,
+    notes="Workers AI GPT-OSS: text model with tools/JSON; reasoning parameters are not assumed.",
+)
+
+
+def _builtin_cloudflare_capabilities(model: str) -> AIModelCapabilities:
+    value = (model or "").strip().lower()
+    if any(marker in value for marker in ("vision", "llava", "moondream")):
+        return _CF_PROFILE_VISION
+    if "gpt-oss" in value:
+        return _CF_PROFILE_GPT_OSS
+    return _CF_PROFILE_UNKNOWN
+
+
+def _profile_overrides(raw: str, label: str) -> Dict[str, dict]:
     """Parse optional JSON overrides; invalid JSON never stops the bot."""
-    if not GROQ_MODEL_PROFILES:
+    if not raw:
         return {}
     try:
-        data = json.loads(GROQ_MODEL_PROFILES)
+        data = json.loads(raw)
     except Exception as e:
-        logger.warning(f"[GROQ] Ignoring invalid GROQ_MODEL_PROFILES JSON ({type(e).__name__})")
+        logger.warning(f"[{label}] Ignoring invalid model-profile JSON ({type(e).__name__})")
         return {}
     if not isinstance(data, dict):
-        logger.warning("[GROQ] GROQ_MODEL_PROFILES must be a JSON object; ignoring")
+        logger.warning(f"[{label}] Model profiles must be a JSON object; ignoring")
         return {}
     return {str(k).strip().lower(): v for k, v in data.items() if isinstance(v, dict)}
 
 
-def resolve_groq_capabilities(model: str) -> GroqModelCapabilities:
-    """Built-in profile for known families, env overrides for everything else."""
-    base = _builtin_groq_capabilities(model)
-    override = _groq_profile_overrides().get((model or "").strip().lower())
+def _resolve_capabilities(
+    model: str, builtin_fn, raw_overrides: str, label: str
+) -> AIModelCapabilities:
+    base = builtin_fn(model)
+    override = _profile_overrides(raw_overrides, label).get((model or "").strip().lower())
     if not override:
         return base
     merged = dict(base.__dict__)
     for key, value in override.items():
         if key not in merged:
-            logger.warning(f"[GROQ] Unknown capability override '{key}' for {model}; ignored")
+            logger.warning(f"[{label}] Unknown capability override '{key}' for {model}; ignored")
             continue
         current = merged[key]
         try:
@@ -1903,21 +2035,107 @@ def resolve_groq_capabilities(model: str) -> GroqModelCapabilities:
             elif isinstance(current, str):
                 value = str(value)
         except (TypeError, ValueError):
-            logger.warning(f"[GROQ] Invalid override value for '{key}' on {model}; ignored")
+            logger.warning(f"[{label}] Invalid override value for '{key}' on {model}; ignored")
             continue
         merged[key] = value
-    return GroqModelCapabilities(**merged)
+    return AIModelCapabilities(**merged)
+
+
+def resolve_groq_capabilities(model: str) -> AIModelCapabilities:
+    return _resolve_capabilities(model, _builtin_groq_capabilities, GROQ_MODEL_PROFILES, "GROQ")
+
+
+def resolve_cloudflare_capabilities(model: str) -> AIModelCapabilities:
+    return _resolve_capabilities(
+        model, _builtin_cloudflare_capabilities, CLOUDFLARE_MODEL_PROFILES, "CLOUDFLARE"
+    )
+
+
+def sanitize_chat_messages(
+    messages: List[Dict[str, Any]], capabilities: AIModelCapabilities, drop
+) -> List[Dict[str, Any]]:
+    """Keep valid roles/content and remove unsupported image parts."""
+    cleaned: List[Dict[str, Any]] = []
+    for entry in messages or []:
+        if not isinstance(entry, dict):
+            continue
+        role = str(entry.get("role", "")).strip().lower()
+        if role == "developer":
+            role = "system"
+        if role not in ("system", "user", "assistant", "tool"):
+            role = "user"
+        content = entry.get("content")
+        if isinstance(content, str):
+            if not content.strip():
+                continue
+        elif isinstance(content, list):
+            parts = []
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                ptype = part.get("type")
+                if ptype == "text":
+                    text = str(part.get("text", ""))
+                    if text.strip():
+                        parts.append({"type": "text", "text": text})
+                elif ptype == "image_url":
+                    if capabilities.supports_vision:
+                        parts.append(part)
+                    else:
+                        drop("image_url", "vision is not supported by this model")
+            if not parts:
+                continue
+            content = parts
+        else:
+            continue
+        item: Dict[str, Any] = {"role": role, "content": content}
+        if role == "tool":
+            tool_call_id = entry.get("tool_call_id")
+            if not tool_call_id:
+                continue
+            item["tool_call_id"] = str(tool_call_id)
+        if role == "assistant" and entry.get("tool_calls") and capabilities.supports_tools:
+            item["tool_calls"] = entry["tool_calls"]
+        cleaned.append(item)
+    if not cleaned:
+        raise ValueError("AI messages are empty after sanitization")
+    return cleaned
+
+
+def summarize_chat_payload(payload: Dict[str, Any]) -> str:
+    """Describe a payload structurally, never its prompt or message text."""
+    messages = payload.get("messages") or []
+    roles: Dict[str, int] = defaultdict(int)
+    chars = 0
+    images = 0
+    for entry in messages:
+        roles[str(entry.get("role", "?"))] += 1
+        content = entry.get("content")
+        if isinstance(content, str):
+            chars += len(content)
+        elif isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "text":
+                    chars += len(str(part.get("text", "")))
+                elif part.get("type") == "image_url":
+                    images += 1
+    extra = payload.get("extra_body") or {}
+    response_format = payload.get("response_format") or {}
+    return (
+        f"keys={sorted(payload.keys())} messages={len(messages)} roles={dict(roles)} "
+        f"chars={chars} images={images} temperature={payload.get('temperature')} "
+        f"max_completion_tokens={payload.get('max_completion_tokens')} "
+        f"stream={payload.get('stream')} response_format={response_format.get('type')} "
+        f"reasoning_effort={extra.get('reasoning_effort')} "
+        f"reasoning_format={extra.get('reasoning_format')} "
+        f"include_reasoning={extra.get('include_reasoning')}"
+    )
 
 
 class GroqModelAdapter:
-    """Turns one provider-neutral request into a model-safe Groq payload.
-
-    It never changes the model by itself. It only removes optional parameters
-    that the selected model is documented not to support, and records every
-    removal so the logs stay honest.
-    """
-
-    _EXTRA_KEYS = ("reasoning_effort", "reasoning_format", "include_reasoning")
+    """Turns one provider-neutral request into a model-safe Groq payload."""
 
     def __init__(self, model: str):
         self.model = (model or "").strip()
@@ -1927,54 +2145,6 @@ class GroqModelAdapter:
     def _drop(self, name: str, reason: str) -> None:
         self.dropped.append(name)
         logger.info(f"[GROQ] Adapter dropped '{name}' for model={self.model}: {reason}")
-
-    def _sanitize_messages(self, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        cleaned: List[Dict[str, Any]] = []
-        for entry in messages or []:
-            if not isinstance(entry, dict):
-                continue
-            role = str(entry.get("role", "")).strip().lower()
-            if role == "developer":
-                role = "system"
-            if role not in ("system", "user", "assistant", "tool"):
-                role = "user"
-            content = entry.get("content")
-            if isinstance(content, str):
-                if not content.strip():
-                    continue
-            elif isinstance(content, list):
-                parts = []
-                for part in content:
-                    if not isinstance(part, dict):
-                        continue
-                    ptype = part.get("type")
-                    if ptype == "text":
-                        text = str(part.get("text", ""))
-                        if text.strip():
-                            parts.append({"type": "text", "text": text})
-                    elif ptype == "image_url":
-                        if self.capabilities.supports_vision:
-                            parts.append(part)
-                        else:
-                            self._drop("image_url", "vision is not supported by this model")
-                if not parts:
-                    continue
-                content = parts
-            else:
-                continue
-            item: Dict[str, Any] = {"role": role, "content": content}
-            if role == "tool":
-                tool_call_id = entry.get("tool_call_id")
-                if not tool_call_id:
-                    continue
-                item["tool_call_id"] = str(tool_call_id)
-            if role == "assistant" and entry.get("tool_calls"):
-                if self.capabilities.supports_tools:
-                    item["tool_calls"] = entry["tool_calls"]
-            cleaned.append(item)
-        if not cleaned:
-            raise ValueError("GROQ messages are empty after sanitization")
-        return cleaned
 
     def build_payload(
         self,
@@ -1993,9 +2163,10 @@ class GroqModelAdapter:
     ) -> Dict[str, Any]:
         if not self.model:
             raise ValueError("GROQ_MODEL is empty")
+        caps = self.capabilities
         payload: Dict[str, Any] = {
             "model": self.model,
-            "messages": self._sanitize_messages(messages),
+            "messages": sanitize_chat_messages(messages, caps, self._drop),
         }
 
         try:
@@ -2008,10 +2179,10 @@ class GroqModelAdapter:
             limit = int(max_completion_tokens)
         except (TypeError, ValueError):
             limit = 3000
-        limit = max(1, min(limit, self.capabilities.max_completion_tokens, GROQ_MAX_OUTPUT_TOKENS))
+        limit = max(1, min(limit, caps.max_completion_tokens, GROQ_MAX_OUTPUT_TOKENS))
         payload["max_completion_tokens"] = limit
 
-        if stream and self.capabilities.supports_streaming:
+        if stream and caps.supports_streaming:
             payload["stream"] = True
         else:
             if stream:
@@ -2033,15 +2204,15 @@ class GroqModelAdapter:
 
         if response_format:
             rtype = response_format.get("type") if isinstance(response_format, dict) else None
-            if rtype == "json_object" and not self.capabilities.supports_json_object:
+            if rtype == "json_object" and not caps.supports_json_object:
                 self._drop("response_format", "JSON object mode is not supported")
-            elif rtype == "json_schema" and not self.capabilities.supports_json_schema:
+            elif rtype == "json_schema" and not caps.supports_json_schema:
                 self._drop("response_format", "JSON schema mode is not supported")
             else:
                 payload["response_format"] = response_format
 
         if tools:
-            if self.capabilities.supports_tools:
+            if caps.supports_tools:
                 payload["tools"] = tools
                 if tool_choice is not None:
                     payload["tool_choice"] = tool_choice
@@ -2053,14 +2224,14 @@ class GroqModelAdapter:
         extra: Dict[str, Any] = {}
         effort = reasoning_effort if reasoning_effort is not None else GROQ_REASONING_EFFORT
         if effort:
-            if self.capabilities.supports_effort(effort):
+            if caps.supports_effort(effort):
                 extra["reasoning_effort"] = effort
             else:
                 self._drop("reasoning_effort", f"'{effort}' is not supported")
 
         fmt = reasoning_format if reasoning_format is not None else GROQ_REASONING_FORMAT
         if fmt:
-            if self.capabilities.supports_reasoning_format:
+            if caps.supports_reasoning_format:
                 extra["reasoning_format"] = fmt
             else:
                 self._drop("reasoning_format", "not supported by this model")
@@ -2069,7 +2240,7 @@ class GroqModelAdapter:
         if inc not in (None, ""):
             if "reasoning_format" in extra:
                 self._drop("include_reasoning", "mutually exclusive with reasoning_format")
-            elif self.capabilities.supports_include_reasoning:
+            elif caps.supports_include_reasoning:
                 extra["include_reasoning"] = str(inc).lower() in ("1", "true", "yes", "on")
             else:
                 self._drop("include_reasoning", "not supported by this model")
@@ -2078,46 +2249,131 @@ class GroqModelAdapter:
             payload["extra_body"] = extra
         return payload
 
-    @staticmethod
-    def summarize_payload(payload: Dict[str, Any]) -> str:
-        """Describe a payload structurally, never its prompt or message text."""
-        messages = payload.get("messages") or []
-        roles: Dict[str, int] = defaultdict(int)
-        chars = 0
-        images = 0
-        for entry in messages:
-            roles[str(entry.get("role", "?"))] += 1
-            content = entry.get("content")
-            if isinstance(content, str):
-                chars += len(content)
-            elif isinstance(content, list):
-                for part in content:
-                    if not isinstance(part, dict):
-                        continue
-                    if part.get("type") == "text":
-                        chars += len(str(part.get("text", "")))
-                    elif part.get("type") == "image_url":
-                        images += 1
-        extra = payload.get("extra_body") or {}
-        response_format = payload.get("response_format") or {}
-        return (
-            f"keys={sorted(payload.keys())} messages={len(messages)} roles={dict(roles)} "
-            f"chars={chars} images={images} temperature={payload.get('temperature')} "
-            f"max_completion_tokens={payload.get('max_completion_tokens')} "
-            f"stream={payload.get('stream')} response_format={response_format.get('type')} "
-            f"reasoning_effort={extra.get('reasoning_effort')} "
-            f"reasoning_format={extra.get('reasoning_format')} "
-            f"include_reasoning={extra.get('include_reasoning')}"
-        )
+    summarize_payload = staticmethod(summarize_chat_payload)
 
 
-class GroqClient:
-    """GroqCloud chat client over the OpenAI-compatible API.
+class CloudflareModelAdapter:
+    """Capability-aware payload builder for Workers AI chat models."""
 
-    Personality, prompts, context management and memory are untouched: this
-    class only transports them to Groq and normalises parameters, retries,
-    timeouts and errors.
+    def __init__(self, model: str):
+        self.model = (model or "").strip()
+        self.capabilities = resolve_cloudflare_capabilities(self.model)
+        self.dropped: List[str] = []
+
+    def _drop(self, name: str, reason: str) -> None:
+        self.dropped.append(name)
+        logger.info(f"[CLOUDFLARE] Adapter dropped '{name}' for model={self.model}: {reason}")
+
+    def build_payload(
+        self,
+        messages: List[Dict[str, Any]],
+        temperature: float = 1.0,
+        max_completion_tokens: int = 3000,
+        stream: bool = False,
+        response_format: Optional[Dict[str, Any]] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: Optional[Any] = None,
+        reasoning_effort: Optional[str] = None,
+        reasoning_format: Optional[str] = None,
+        include_reasoning: Optional[str] = None,
+        top_p: Optional[float] = None,
+        stop: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        if not self.model:
+            raise ValueError("CLOUDFLARE_MODEL is empty")
+        caps = self.capabilities
+        payload: Dict[str, Any] = {
+            "model": self.model,
+            "messages": sanitize_chat_messages(messages, caps, self._drop),
+        }
+        try:
+            temp = float(temperature)
+        except (TypeError, ValueError):
+            temp = 1.0
+        payload["temperature"] = max(0.0, min(2.0, temp))
+
+        try:
+            limit = int(max_completion_tokens)
+        except (TypeError, ValueError):
+            limit = 3000
+        limit = max(1, min(limit, caps.max_completion_tokens, CLOUDFLARE_MAX_OUTPUT_TOKENS))
+        payload["max_completion_tokens"] = limit
+
+        if stream and caps.supports_streaming:
+            payload["stream"] = True
+        else:
+            if stream:
+                self._drop("stream", "streaming is not supported by this model")
+            payload["stream"] = False
+
+        if top_p is not None:
+            try:
+                value = float(top_p)
+                if 0.0 <= value <= 1.0:
+                    payload["top_p"] = value
+                else:
+                    self._drop("top_p", "value outside 0..1")
+            except (TypeError, ValueError):
+                self._drop("top_p", "not a number")
+
+        if stop is not None:
+            payload["stop"] = stop
+
+        if response_format:
+            rtype = response_format.get("type") if isinstance(response_format, dict) else None
+            if rtype == "json_object" and not caps.supports_json_object:
+                self._drop("response_format", "JSON object mode is not supported")
+            elif rtype == "json_schema" and not caps.supports_json_schema:
+                self._drop("response_format", "JSON schema mode is not supported")
+            else:
+                payload["response_format"] = response_format
+
+        if tools:
+            if caps.supports_tools:
+                payload["tools"] = tools
+                if tool_choice is not None:
+                    payload["tool_choice"] = tool_choice
+            else:
+                self._drop("tools", "tool calling is not supported")
+        elif tool_choice is not None:
+            self._drop("tool_choice", "no tools were provided")
+
+        extra: Dict[str, Any] = {}
+        if reasoning_effort and caps.supports_effort(reasoning_effort):
+            extra["reasoning_effort"] = reasoning_effort
+        elif reasoning_effort:
+            self._drop("reasoning_effort", f"'{reasoning_effort}' is not supported")
+
+        if reasoning_format and caps.supports_reasoning_format:
+            extra["reasoning_format"] = reasoning_format
+        elif reasoning_format:
+            self._drop("reasoning_format", "not supported by this model")
+
+        if include_reasoning not in (None, ""):
+            if "reasoning_format" in extra:
+                self._drop("include_reasoning", "mutually exclusive with reasoning_format")
+            elif caps.supports_include_reasoning:
+                extra["include_reasoning"] = str(include_reasoning).lower() in ("1", "true", "yes", "on")
+            else:
+                self._drop("include_reasoning", "not supported by this model")
+
+        if extra:
+            payload["extra_body"] = extra
+        return payload
+
+    summarize_payload = staticmethod(summarize_chat_payload)
+
+
+class BaseAIClient:
+    """Provider-neutral chat client used by every Za3bour AI feature.
+
+    Subclasses only configure transport (endpoint, credentials, adapter and
+    retry limits). Messages, refusal detection, retries, error normalisation,
+    payload correction and logging stay identical across providers.
     """
+
+    provider_name = "ai"
+    supports_web_grounding = False
 
     FACT_EXTRACTION_SYSTEM = """أنت نظام استخراج حقائق. من المحادثة التالية، استخرج أي حقائق شخصية عن المستخدم.
 أرجع JSON فقط بالصيغة:
@@ -2125,11 +2381,6 @@ class GroqClient:
 إذا لم تجد حقائق جديدة، أرجع {"facts": []}.
 لا تخترع حقائق غير موجودة في النص."""
 
-    # This deployment does not send a web-search tool to Groq. The model may
-    # have its own built-in tools, but we never pretend that sources exist.
-    supports_web_grounding = False
-
-    # Human-readable error classes used in logs (never the raw provider body).
     ERROR_LABELS = {
         "auth": "authentication_error",
         "model_not_found": "model_not_found",
@@ -2142,35 +2393,28 @@ class GroqClient:
         "unknown": "unknown_error",
     }
 
+    _REFUSAL_PATTERNS = (
+        re.compile(r"\b(?:i\s+can(?:'?t|not)|i\s+won'?t|i\s+must\s+decline|cannot\s+help|not\s+able\s+to\s+help|against\s+(?:my|the)\s+(?:rules|policy))\b", re.I),
+        re.compile(r"ما بقدر|ما أقدر|لا أستطيع|خارج حدودي|مخالف للقواعد|لا يمكنني مساعدتك|معذرة، لا|أعتذر، لا", re.I),
+    )
+
     def __init__(self):
-        self.api_key = GROQ_API_KEY
-        self.model = GROQ_MODEL
-        self.base_url = GROQ_BASE_URL
+        self.model = ""
+        self.adapter = None
         self._client = None
         self._ready = False
         self._cooldown_until = 0.0
+        self._cooldown_seconds = 60
+        self._max_retries = 2
+        self._retry_base_delay = 1.5
+        self._max_retry_wait = 30
+        self._request_timeout = 60
+        self._last_error_kind: Optional[str] = None
         self.embedding_client = EmbeddingClient()
-        self.adapter = GroqModelAdapter(self.model)
-        caps = self.adapter.capabilities
-        logger.info(
-            f"[GROQ] Model adapter ready (model={self.model}, family={caps.family}, "
-            f"effort={list(caps.reasoning_effort_values)}, reasoning_format={caps.supports_reasoning_format}, "
-            f"vision={caps.supports_vision}, json={caps.supports_json_object}, max_out={caps.max_completion_tokens})"
-        )
-        if _OPENAI_AVAILABLE and self.api_key:
-            try:
-                self._client = AsyncOpenAI(
-                    api_key=self.api_key,
-                    base_url=self.base_url,
-                    timeout=GROQ_REQUEST_TIMEOUT,
-                    max_retries=0,  # retries are handled here with backoff and logs
-                )
-                self._ready = True
-                logger.info(f"✅ Groq client ready (model={self.model}, base_url={self.base_url})")
-            except Exception as e:
-                logger.error(f"[GROQ] init failed: {type(e).__name__}")
-        else:
-            logger.error("❌ Groq SDK غير مثبت أو GROQ_API_KEY مفقود.")
+
+    @property
+    def log_prefix(self) -> str:
+        return f"[{self.provider_name.upper()}]"
 
     def is_configured(self) -> bool:
         return self._ready
@@ -2179,23 +2423,20 @@ class GroqClient:
         return time.time() < self._cooldown_until
 
     def supports_vision(self) -> bool:
-        return self.adapter.capabilities.supports_vision
+        return bool(self.adapter and self.adapter.capabilities.supports_vision)
 
     def _cooldown_remaining(self) -> float:
         return max(0.0, self._cooldown_until - time.time())
 
-    @staticmethod
-    def _is_quota_error(exception: Exception) -> bool:
-        return GroqClient._classify_error(exception) == "rate_limit"
+    @classmethod
+    def _is_quota_error(cls, exception: Exception) -> bool:
+        return cls._classify_error(exception) == "rate_limit"
 
     def _enter_cooldown(self):
-        self._cooldown_until = time.time() + GROQ_RATE_LIMIT_COOLDOWN
-        logger.warning(f"[GROQ] Rate limit reached; pausing AI calls for {GROQ_RATE_LIMIT_COOLDOWN}s")
-
-    _REFUSAL_PATTERNS = (
-        re.compile(r"\b(?:i\s+can(?:'?t|not)|i\s+won'?t|i\s+must\s+decline|cannot\s+help|not\s+able\s+to\s+help|against\s+(?:my|the)\s+(?:rules|policy))\b", re.I),
-        re.compile(r"ما بقدر|ما أقدر|لا أستطيع|خارج حدودي|مخالف للقواعد|لا يمكنني مساعدتك|معذرة، لا|أعتذر، لا", re.I),
-    )
+        self._cooldown_until = time.time() + self._cooldown_seconds
+        logger.warning(
+            f"{self.log_prefix} Rate limit reached; pausing AI calls for {self._cooldown_seconds}s"
+        )
 
     @classmethod
     def _is_refusal_text(cls, text: str) -> bool:
@@ -2217,10 +2458,11 @@ class GroqClient:
     @staticmethod
     def _classify_error(exception: Exception) -> str:
         text = f"{type(exception).__name__} {exception}".lower()
-        status = GroqClient._status_code(exception)
+        status = BaseAIClient._status_code(exception)
         if (
             "context_length" in text or "context length" in text
             or "maximum context" in text or "too many tokens" in text
+            or "context window" in text or "input is too long" in text
         ):
             return "context_length"
         if isinstance(exception, asyncio.TimeoutError) or "timeout" in text or "timed out" in text:
@@ -2266,9 +2508,9 @@ class GroqClient:
         value = re.sub(r"(?i)(api[_\- ]?key|token|password|secret)\s*[:=]\s*\S+", r"\1=[REDACTED]", value)
         return value
 
-    @staticmethod
-    def _safe_error_details(exception: Exception) -> Dict[str, str]:
-        """Extract Groq's real error fields without ever logging secrets."""
+    @classmethod
+    def _safe_error_details(cls, exception: Exception) -> Dict[str, str]:
+        """Extract the provider's real error fields without logging secrets."""
         details: Dict[str, str] = {}
         sources: List[dict] = []
         body = getattr(exception, "body", None)
@@ -2290,16 +2532,27 @@ class GroqClient:
                 for key in ("message", "type", "code", "param"):
                     if error.get(key) is not None and key not in details:
                         details[key] = str(error[key])
+            if isinstance(data, dict) and isinstance(data.get("errors"), list):
+                cloudflare_message = "; ".join(
+                    str(item.get("message", item)) if isinstance(item, dict) else str(item)
+                    for item in data["errors"]
+                )
+                if cloudflare_message and "message" not in details:
+                    details["message"] = cloudflare_message
             for key in ("failed_generation",):
                 if isinstance(data, dict) and data.get(key) and key not in details:
                     details[key] = str(data[key])[:200]
         if "message" not in details:
             details["message"] = str(exception)
-        return {key: " ".join(GroqClient._redact_text(value).split())[:500] for key, value in details.items()}
+        return {
+            key: " ".join(cls._redact_text(value).split())[:500]
+            for key, value in details.items()
+        }
 
     @staticmethod
-    def _build_messages(system_prompt: str, conversation_history: List[Dict[str, str]],
-                        user_message: str) -> List[Dict[str, str]]:
+    def _build_messages(
+        system_prompt: str, conversation_history: List[Dict[str, str]], user_message: str
+    ) -> List[Dict[str, str]]:
         messages: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
         for entry in conversation_history or []:
             role = entry.get("role", "user")
@@ -2324,7 +2577,14 @@ class GroqClient:
         return [messages[0]] + tail[-keep:]
 
     @staticmethod
-    def _extract_text(response) -> str:
+    def _clean_text(text: Any) -> str:
+        value = str(text or "").strip()
+        # Defensive: never let raw reasoning tags reach Discord.
+        value = re.sub(r"<think(?:ing)?>.*?</think(?:ing)?>", "", value, flags=re.S | re.I).strip()
+        return value
+
+    @classmethod
+    def _extract_text(cls, response) -> str:
         choices = getattr(response, "choices", None) or []
         if not choices:
             return ""
@@ -2337,15 +2597,13 @@ class GroqClient:
                 else:
                     parts.append(str(getattr(part, "text", "")))
             content = "".join(parts)
-        text = (content or "").strip()
-        # Defensive: never let raw reasoning tags reach Discord.
-        text = re.sub(r"<think(?:ing)?>.*?</think(?:ing)?>", "", text, flags=re.S | re.I).strip()
-        return text
+        return cls._clean_text(content)
 
     @staticmethod
-    def _correct_payload(payload: Dict[str, Any], details: Dict[str, str],
-                         dropped: set) -> Optional[Dict[str, Any]]:
-        """Remove exactly the parameter Groq complained about, once."""
+    def _correct_payload(
+        payload: Dict[str, Any], details: Dict[str, str], dropped: set
+    ) -> Optional[Dict[str, Any]]:
+        """Remove exactly the parameter the provider complained about, once."""
         haystack = " ".join(
             str(details.get(key, "")) for key in ("param", "code", "message", "type")
         ).lower()
@@ -2393,11 +2651,13 @@ class GroqClient:
         tools: Optional[List[Dict[str, Any]]] = None,
         tool_choice: Optional[Any] = None,
     ) -> AIResponse:
+        prefix = self.log_prefix
         if not self._ready:
             return AIResponse("", "error")
+        self._last_error_kind = None
         if self.is_rate_limited():
             logger.warning(
-                f"[GROQ] Rate limit reached; cooldown active for {self._cooldown_remaining():.0f}s"
+                f"{prefix} Rate limit reached; cooldown active for {self._cooldown_remaining():.0f}s"
             )
             return AIResponse("", "quota")
 
@@ -2417,40 +2677,44 @@ class GroqClient:
                 stop=stop,
             )
         except ValueError as e:
-            logger.error(f"[GROQ] Invalid request payload: {e}")
+            logger.error(f"{prefix} Invalid request payload: {e}")
             return AIResponse("", "error")
 
-        attempts = GROQ_MAX_RETRIES + 1
+        attempts = self._max_retries + 1
         trimmed = False
         corrected = False
         dropped: set = set()
         for attempt in range(1, attempts + 1):
             started = time.monotonic()
-            logger.info(f"[GROQ] Request started (model={self.model}, label={label}, attempt={attempt})")
+            logger.info(
+                f"{prefix} Request started (model={self.model}, label={label}, attempt={attempt})"
+            )
             try:
                 response = await self._client.chat.completions.create(**payload)
                 elapsed = time.monotonic() - started
                 text = self._extract_text(response)
                 if not text:
                     logger.warning(
-                        f"[GROQ] Request failed (model={self.model}, label={label}, "
+                        f"{prefix} Request failed (model={self.model}, label={label}, "
                         f"error=empty_response, duration={elapsed:.2f}s)"
                     )
                     return AIResponse("", "error")
                 if self._is_refusal_text(text):
                     logger.info(
-                        f"[GROQ] Request succeeded (model={self.model}, label={label}, "
+                        f"{prefix} Request succeeded (model={self.model}, label={label}, "
                         f"refusal=true, duration={elapsed:.2f}s)"
                     )
                     return AIResponse("", "refusal")
                 self._cooldown_until = 0.0
                 logger.info(
-                    f"[GROQ] Request succeeded (model={self.model}, label={label}, duration={elapsed:.2f}s)"
+                    f"{prefix} Request succeeded (model={self.model}, label={label}, "
+                    f"duration={elapsed:.2f}s)"
                 )
                 return AIResponse(text, "ok")
             except Exception as e:
                 elapsed = time.monotonic() - started
                 kind = self._classify_error(e)
+                self._last_error_kind = kind
                 status = self._status_code(e)
                 details = self._safe_error_details(e)
                 detail_text = " ".join(
@@ -2458,20 +2722,25 @@ class GroqClient:
                     if details.get(key)
                 )
                 logger.warning(
-                    f"[GROQ] Request failed (model={self.model}, label={label}, "
+                    f"{prefix} Request failed (model={self.model}, label={label}, "
                     f"status={status if status is not None else '-'}, "
-                    f"error={self.ERROR_LABELS.get(kind, kind)}, {detail_text}, duration={elapsed:.2f}s)"
+                    f"error={self.ERROR_LABELS.get(kind, kind)}, {detail_text}, "
+                    f"duration={elapsed:.2f}s)"
                 )
 
                 if kind == "invalid_request":
-                    logger.warning(f"[GROQ] Payload summary (label={label}): {self.adapter.summarize_payload(payload)}")
+                    logger.warning(
+                        f"{prefix} Payload summary (label={label}): "
+                        f"{self.adapter.summarize_payload(payload)}"
+                    )
                     if not corrected:
                         fixed = self._correct_payload(payload, details, dropped)
                         if fixed is not None and attempt < attempts:
                             corrected = True
                             payload = fixed
                             logger.warning(
-                                f"[GROQ] Retrying once with corrected payload (dropped={sorted(dropped)})"
+                                f"{prefix} Retrying once with corrected payload "
+                                f"(dropped={sorted(dropped)})"
                             )
                             continue
                     return AIResponse("", "error")
@@ -2480,35 +2749,44 @@ class GroqClient:
                     if not trimmed:
                         trimmed = True
                         payload["messages"] = self._trim_messages(payload["messages"])
-                        logger.warning("[GROQ] Context length exceeded; retrying with trimmed history")
+                        logger.warning(
+                            f"{prefix} Context length exceeded; retrying with trimmed history"
+                        )
                         continue
                     return AIResponse("", "error")
 
                 if kind == "rate_limit":
                     self._enter_cooldown()
                     header_wait = self._retry_after_seconds(e)
-                    wait = header_wait if header_wait is not None else GROQ_RETRY_BASE_DELAY * (2 ** (attempt - 1))
-                    wait = min(max(0.0, wait), GROQ_MAX_RETRY_WAIT)
+                    wait = (
+                        header_wait if header_wait is not None
+                        else self._retry_base_delay * (2 ** (attempt - 1))
+                    )
+                    wait = min(max(0.0, wait), self._max_retry_wait)
                     if attempt < attempts:
-                        logger.warning(f"[GROQ] Rate limit reached; retrying in {wait:.1f}s")
+                        logger.warning(f"{prefix} Rate limit reached; retrying in {wait:.1f}s")
                         await asyncio.sleep(wait)
                         continue
-                    logger.warning("[GROQ] Rate limit reached; no attempts left")
+                    logger.warning(f"{prefix} Rate limit reached; no attempts left")
                     return AIResponse("", "quota")
 
                 if kind in ("auth", "model_not_found"):
                     if kind == "model_not_found":
                         logger.error(
-                            f"[GROQ] Model not found: {self.model}. "
-                            "Check GROQ_MODEL or the model access on your Groq account."
+                            f"{prefix} Model not found: {self.model}. "
+                            "Check the model environment variable or account access."
                         )
                     return AIResponse("", "error")
 
                 if kind == "timeout":
-                    logger.warning(f"[GROQ] Timeout (model={self.model}, label={label}, attempt={attempt})")
+                    logger.warning(
+                        f"{prefix} Timeout (model={self.model}, label={label}, attempt={attempt})"
+                    )
 
                 if attempt < attempts:
-                    delay = min(GROQ_RETRY_BASE_DELAY * (2 ** (attempt - 1)), GROQ_MAX_RETRY_WAIT)
+                    delay = min(
+                        self._retry_base_delay * (2 ** (attempt - 1)), self._max_retry_wait
+                    )
                     delay += random.uniform(0, 0.5)
                     await asyncio.sleep(delay)
                     continue
@@ -2516,43 +2794,52 @@ class GroqClient:
 
         return AIResponse("", "error")
 
-    async def ask_detailed(self, system_prompt: str, conversation_history: List[Dict[str, str]],
-                           user_message: str, temperature: float = 1.0, max_tokens: int = 3000,
-                           use_grounding: Optional[bool] = None) -> AIResponse:
-        """Single AI call with explicit refusal/error separation.
-
-        The signature is kept identical to the previous provider so every
-        existing call site (chat, diary, lifestyle, proactive, deep search,
-        RAG) keeps working without touching its logic.
-        """
+    async def ask_detailed(
+        self,
+        system_prompt: str,
+        conversation_history: List[Dict[str, str]],
+        user_message: str,
+        temperature: float = 1.0,
+        max_tokens: int = 3000,
+        use_grounding: Optional[bool] = None,
+    ) -> AIResponse:
+        """Single AI call with explicit refusal/error separation."""
         if use_grounding and WEB_SEARCH_ENABLED:
             logger.info(
-                "[GROQ] Web grounding requested, but this bot does not send a search tool; "
-                "answering without invented sources."
+                f"{self.log_prefix} Web grounding requested, but this bot does not send "
+                "a search tool; answering without invented sources."
             )
         messages = self._build_messages(system_prompt, conversation_history, user_message)
         return await self._chat_completion(messages, temperature, max_tokens, label="chat")
 
-    async def ask(self, system_prompt: str, conversation_history: List[Dict[str, str]],
-                  user_message: str, temperature: float = 1.0, max_tokens: int = 3000,
-                  use_grounding: Optional[bool] = None) -> Optional[str]:
-        """Backwards-compatible text-only interface used by helpers/background tasks."""
+    async def ask(
+        self,
+        system_prompt: str,
+        conversation_history: List[Dict[str, str]],
+        user_message: str,
+        temperature: float = 1.0,
+        max_tokens: int = 3000,
+        use_grounding: Optional[bool] = None,
+    ) -> Optional[str]:
         result = await self.ask_detailed(
-            system_prompt, conversation_history, user_message, temperature, max_tokens, use_grounding
+            system_prompt, conversation_history, user_message,
+            temperature, max_tokens, use_grounding,
         )
         return result.text if result.status == "ok" else None
 
     async def get_embedding(self, text: str) -> Optional[List[float]]:
-        """Embeddings are delegated to the optional Gemini client (Groq has none)."""
         return await self.embedding_client.get_embedding(text)
 
-    async def ask_vision(self, system_prompt: str, text: str, image_bytes: bytes,
-                         mime_type: str = "image/jpeg") -> Optional[str]:
+    async def ask_vision(
+        self, system_prompt: str, text: str, image_bytes: bytes,
+        mime_type: str = "image/jpeg",
+    ) -> Optional[str]:
         if not image_bytes:
             return None
         if not self.supports_vision():
             logger.warning(
-                f"[GROQ] Vision requested but model={self.model} does not support image input; skipping."
+                f"{self.log_prefix} Vision requested but model={self.model} has no "
+                "vision capability in its profile; skipping."
             )
             return None
         mime = mime_type or "image/jpeg"
@@ -2567,7 +2854,9 @@ class GroqClient:
                 ],
             },
         ]
-        result = await self._chat_completion(messages, temperature=0.7, max_tokens=1000, label="vision")
+        result = await self._chat_completion(
+            messages, temperature=0.7, max_tokens=1000, label="vision"
+        )
         return result.text if result.status == "ok" else None
 
     async def extract_facts(self, user_message: str, bot_reply: str) -> List[Dict[str, Any]]:
@@ -2612,17 +2901,307 @@ class GroqClient:
                 clean.append({"key": k, "value": v, "confidence": max(0.1, min(1.0, conf))})
             return clean
         except Exception:
-            logger.warning("[GROQ] Fact extraction returned non-JSON; ignoring")
+            logger.warning(f"{self.log_prefix} Fact extraction returned non-JSON; ignoring")
             return []
 
     @staticmethod
     def _looks_like_secret(text: str) -> bool:
-        markers = ["api_key", "apikey", "token", "bearer ", "password", "secret", "authorization:", "-----begin", "ssh-rsa", "sk-", "xoxb-", "ghp_"]
+        markers = [
+            "api_key", "apikey", "token", "bearer ", "password", "secret",
+            "authorization:", "-----begin", "ssh-rsa", "sk-", "xoxb-", "ghp_",
+        ]
         if any(m in text.lower() for m in markers):
             return True
         if re.search(r'\b(?:\d[ -]?){13,19}\b', text):
             return True
         return False
+
+
+class GroqClient(BaseAIClient):
+    """GroqCloud chat client over the OpenAI-compatible API."""
+
+    provider_name = "groq"
+
+    def __init__(self):
+        super().__init__()
+        self.api_key = GROQ_API_KEY
+        self.model = GROQ_MODEL
+        self.base_url = GROQ_BASE_URL
+        self.adapter = GroqModelAdapter(self.model)
+        self._cooldown_seconds = GROQ_RATE_LIMIT_COOLDOWN
+        self._max_retries = GROQ_MAX_RETRIES
+        self._retry_base_delay = GROQ_RETRY_BASE_DELAY
+        self._max_retry_wait = GROQ_MAX_RETRY_WAIT
+        self._request_timeout = GROQ_REQUEST_TIMEOUT
+        caps = self.adapter.capabilities
+        logger.info(
+            f"[GROQ] Model adapter ready (model={self.model}, family={caps.family}, "
+            f"effort={list(caps.reasoning_effort_values)}, "
+            f"reasoning_format={caps.supports_reasoning_format}, "
+            f"vision={caps.supports_vision}, json={caps.supports_json_object}, "
+            f"max_out={caps.max_completion_tokens})"
+        )
+        if _OPENAI_AVAILABLE and self.api_key:
+            try:
+                self._client = AsyncOpenAI(
+                    api_key=self.api_key,
+                    base_url=self.base_url,
+                    timeout=self._request_timeout,
+                    max_retries=0,
+                )
+                self._ready = True
+                logger.info(f"✅ Groq client ready (model={self.model}, base_url={self.base_url})")
+            except Exception as e:
+                logger.error(f"[GROQ] init failed: {type(e).__name__}")
+        else:
+            logger.error("❌ Groq SDK غير مثبت أو GROQ_API_KEY مفقود.")
+
+
+class CloudflareClient(BaseAIClient):
+    """Cloudflare Workers AI chat client (OpenAI-compatible endpoint).
+
+    Falls back to the native /ai/run adapter when a model is not served by the
+    Chat Completions interface (CLOUDFLARE_USE_RUN_ENDPOINT=auto/true).
+    """
+
+    provider_name = "cloudflare"
+
+    def __init__(self):
+        super().__init__()
+        self.api_token = CLOUDFLARE_API_TOKEN
+        self.account_id = CLOUDFLARE_ACCOUNT_ID
+        self.model = CLOUDFLARE_MODEL
+        self.base_url = CLOUDFLARE_BASE_URL
+        self.adapter = CloudflareModelAdapter(self.model)
+        self._cooldown_seconds = CLOUDFLARE_RATE_LIMIT_COOLDOWN
+        self._max_retries = CLOUDFLARE_MAX_RETRIES
+        self._retry_base_delay = CLOUDFLARE_RETRY_BASE_DELAY
+        self._max_retry_wait = CLOUDFLARE_MAX_RETRY_WAIT
+        self._request_timeout = CLOUDFLARE_REQUEST_TIMEOUT
+        self._native_tried = False
+        raw_mode = (CLOUDFLARE_USE_RUN_ENDPOINT or "auto").lower()
+        if raw_mode in ("true", "1", "yes", "on"):
+            self._use_run_endpoint: Any = True
+        elif raw_mode in ("false", "0", "no", "off"):
+            self._use_run_endpoint = False
+        else:
+            self._use_run_endpoint = "auto"
+        caps = self.adapter.capabilities
+        logger.info(
+            f"[CLOUDFLARE] Model adapter ready (model={self.model}, family={caps.family}, "
+            f"vision={caps.supports_vision}, json={caps.supports_json_object}, "
+            f"max_out={caps.max_completion_tokens}, run_endpoint={self._use_run_endpoint})"
+        )
+        if _OPENAI_AVAILABLE and self.api_token and self.base_url and self.model:
+            try:
+                self._client = AsyncOpenAI(
+                    api_key=self.api_token,
+                    base_url=self.base_url,
+                    timeout=self._request_timeout,
+                    max_retries=0,
+                )
+                self._ready = True
+                logger.info(
+                    f"✅ Cloudflare Workers AI client ready (model={self.model}, "
+                    f"base_url={self.base_url})"
+                )
+            except Exception as e:
+                logger.error(f"[CLOUDFLARE] init failed: {type(e).__name__}")
+        else:
+            logger.error(
+                "❌ Cloudflare client غير مهيأ: تحقق من CLOUDFLARE_API_TOKEN و"
+                "CLOUDFLARE_ACCOUNT_ID وCLOUDFLARE_MODEL."
+            )
+
+    async def _chat_completion(self, *args, **kwargs) -> AIResponse:
+        if self._use_run_endpoint is True:
+            return await self._native_run(*args, **kwargs)
+        result = await super()._chat_completion(*args, **kwargs)
+        if (
+            self._use_run_endpoint == "auto"
+            and not self._native_tried
+            and self._last_error_kind in ("model_not_found", "invalid_request")
+        ):
+            self._native_tried = True
+            logger.warning(
+                "[CLOUDFLARE] Chat Completions rejected this model; trying native /ai/run adapter"
+            )
+            messages = args[0] if args else kwargs.get("messages")
+            temperature = args[1] if len(args) > 1 else kwargs.get("temperature", 1.0)
+            max_tokens = args[2] if len(args) > 2 else kwargs.get("max_tokens", 3000)
+            label = args[3] if len(args) > 3 else kwargs.get("label", "chat")
+            native_result = await self._native_run(messages, temperature, max_tokens, label)
+            if native_result.status == "ok":
+                self._use_run_endpoint = True
+                logger.info(
+                    "[CLOUDFLARE] Native /ai/run adapter is now the active transport for this model."
+                )
+            return native_result
+        return result
+
+    async def _native_run(
+        self,
+        messages: List[Dict[str, Any]],
+        temperature: float = 1.0,
+        max_tokens: int = 3000,
+        label: str = "chat",
+        **_ignored,
+    ) -> AIResponse:
+        """Native Workers AI /ai/run adapter for text-only chat models."""
+        prefix = "[CLOUDFLARE]"
+        if not (self.account_id and self.api_token and self.model):
+            return AIResponse("", "error")
+        has_image = any(
+            isinstance(m.get("content"), list)
+            and any(isinstance(p, dict) and p.get("type") == "image_url" for p in m["content"])
+            for m in (messages or [])
+        )
+        if has_image:
+            logger.warning(f"{prefix} Native /ai/run adapter is text-only; image request skipped")
+            return AIResponse("", "error")
+        try:
+            payload = self.adapter.build_payload(
+                messages, temperature=temperature, max_completion_tokens=max_tokens
+            )
+        except ValueError as e:
+            logger.error(f"{prefix} Invalid native payload: {e}")
+            return AIResponse("", "error")
+        native_messages = payload.get("messages") or []
+
+        url = (
+            f"https://api.cloudflare.com/client/v4/accounts/{self.account_id}"
+            f"/ai/run/{self.model}"
+        )
+        headers = {
+            "Authorization": f"Bearer {self.api_token}",
+            "Content-Type": "application/json",
+        }
+        base_payload: Dict[str, Any] = {
+            "messages": native_messages,
+            "max_tokens": payload.get("max_completion_tokens", 3000),
+            "temperature": payload.get("temperature", 1.0),
+        }
+        attempts = self._max_retries + 1
+        prompt_retry = False
+        for attempt in range(1, attempts + 1):
+            started = time.monotonic()
+            logger.info(
+                f"{prefix} Native request started (model={self.model}, label={label}, attempt={attempt})"
+            )
+            try:
+                timeout = aiohttp.ClientTimeout(total=self._request_timeout)
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    async with session.post(url, headers=headers, json=base_payload) as response:
+                        status = response.status
+                        retry_after = response.headers.get("retry-after")
+                        try:
+                            data = await response.json(content_type=None)
+                        except Exception:
+                            data = {}
+                elapsed = time.monotonic() - started
+                if status == 200 and isinstance(data, dict) and data.get("success", True):
+                    result = data.get("result")
+                    text = ""
+                    if isinstance(result, dict):
+                        for key in ("response", "text", "output"):
+                            if isinstance(result.get(key), str) and result[key].strip():
+                                text = result[key]
+                                break
+                        if not text and isinstance(result.get("choices"), list) and result["choices"]:
+                            choice = result["choices"][0] or {}
+                            message = choice.get("message") or {}
+                            text = message.get("content") or choice.get("text") or ""
+                    elif isinstance(result, str):
+                        text = result
+                    elif isinstance(result, list):
+                        text = " ".join(str(item) for item in result)
+                    text = self._clean_text(text)
+                    if not text:
+                        logger.warning(
+                            f"{prefix} Native request failed (model={self.model}, "
+                            f"label={label}, error=empty_response, duration={elapsed:.2f}s)"
+                        )
+                        return AIResponse("", "error")
+                    if self._is_refusal_text(text):
+                        return AIResponse("", "refusal")
+                    logger.info(
+                        f"{prefix} Native request succeeded (model={self.model}, "
+                        f"label={label}, duration={elapsed:.2f}s)"
+                    )
+                    return AIResponse(text, "ok")
+
+                errors = data.get("errors") if isinstance(data, dict) else None
+                message = "; ".join(
+                    str(e.get("message", e)) if isinstance(e, dict) else str(e)
+                    for e in (errors or [])
+                ) or f"HTTP {status}"
+                message = " ".join(self._redact_text(message).split())[:500]
+                logger.warning(
+                    f"{prefix} Native request failed (model={self.model}, label={label}, "
+                    f"status={status}, message={message!r}, duration={elapsed:.2f}s)"
+                )
+                if status == 429:
+                    self._enter_cooldown()
+                    wait = min(
+                        float(retry_after) if retry_after and str(retry_after).isdigit() else 5.0,
+                        self._max_retry_wait,
+                    )
+                    if attempt < attempts:
+                        await asyncio.sleep(wait)
+                        continue
+                    return AIResponse("", "quota")
+                if status >= 500 and attempt < attempts:
+                    await asyncio.sleep(min(self._retry_base_delay * attempt, self._max_retry_wait))
+                    continue
+                if status == 400 and not prompt_retry:
+                    # Some native text models accept `prompt` but not `messages`.
+                    prompt_retry = True
+                    prompt = "\n".join(
+                        f"{m.get('role', 'user')}: "
+                        + (
+                            m.get("content")
+                            if isinstance(m.get("content"), str)
+                            else " ".join(
+                                str(p.get("text", "")) for p in m.get("content", [])
+                                if isinstance(p, dict) and p.get("type") == "text"
+                            )
+                        )
+                        for m in native_messages
+                    )
+                    base_payload = {
+                        "prompt": prompt,
+                        "max_tokens": payload.get("max_completion_tokens", 3000),
+                        "temperature": payload.get("temperature", 1.0),
+                    }
+                    logger.warning(f"{prefix} Retrying native request with 'prompt' input")
+                    continue
+                return AIResponse("", "error")
+            except asyncio.TimeoutError:
+                logger.warning(
+                    f"{prefix} Native timeout (model={self.model}, label={label}, attempt={attempt})"
+                )
+                if attempt < attempts:
+                    continue
+                return AIResponse("", "error")
+            except Exception as e:
+                logger.warning(
+                    f"{prefix} Native request error (model={self.model}, label={label}, "
+                    f"error={type(e).__name__})"
+                )
+                if attempt < attempts:
+                    await asyncio.sleep(min(self._retry_base_delay * attempt, self._max_retry_wait))
+                    continue
+                return AIResponse("", "error")
+        return AIResponse("", "error")
+
+
+def create_ai_client() -> BaseAIClient:
+    """Single place that selects the configured chat provider."""
+    if AI_PROVIDER == "cloudflare":
+        return CloudflareClient()
+    if AI_PROVIDER == "groq":
+        return GroqClient()
+    raise ValueError(f"Unsupported AI_PROVIDER: {AI_PROVIDER!r}")
 
 # ============================================================
 # 12.1 RAGManager
@@ -3395,7 +3974,7 @@ class ZaboorBot(commands.Bot):
         intents.message_content = True; intents.members = True; intents.guilds = True; intents.moderation = True
         super().__init__(command_prefix="!", intents=intents)
 
-        self.ai_client = GroqClient()
+        self.ai_client = create_ai_client()
         self.refusal_responder = RefusalResponder()
         self.memory = ConversationMemory()
         self.mood_manager = MoodManager()
@@ -3449,8 +4028,8 @@ class ZaboorBot(commands.Bot):
 
     async def on_ready(self):
         logger.info(f"✅ {BOT_NAME} is online as {self.user} (ID: {self.user.id})")
-        logger.info(f"AI provider: GroqCloud | model: {GROQ_MODEL}"); logger.info(f"👤 Creator: {CREATOR_NAME} ({CREATOR_DISCORD_USERNAME})"); logger.info(f"🏠 Server: {SERVER_NAME}")
-        logger.info(f"🔑 Groq configured: {'yes' if self.ai_client.is_configured() else 'no'}")
+        logger.info(f"AI provider: {self.ai_client.provider_name} | model: {self.ai_client.model}"); logger.info(f"👤 Creator: {CREATOR_NAME} ({CREATOR_DISCORD_USERNAME})"); logger.info(f"🏠 Server: {SERVER_NAME}")
+        logger.info(f"🔑 AI configured: {'yes' if self.ai_client.is_configured() else 'no'}")
         await self.change_presence(activity=discord.CustomActivity(name="Idle", emoji="🎮"))
         self.mood_manager.set_bot_user_id(self.user.id); self.mood_manager.set_bot(self)
 

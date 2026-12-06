@@ -23,6 +23,8 @@ PROJECT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_DIR))
 
 os.environ.setdefault("DISCORD_TOKEN", "dummy.token.for.tests")
+os.environ["AI_PROVIDER"] = "groq"
+os.environ["EMBEDDING_PROVIDER"] = "gemini"
 os.environ.setdefault("GROQ_API_KEY", "dummy-groq-key-for-tests")
 os.environ.setdefault("GROQ_MODEL", "qwen/qwen3.8-27b")
 
@@ -220,6 +222,36 @@ class FakeAPIError(Exception):
         self.body = body
 
 
+class FakeAiohttpResponse:
+    def __init__(self, status, data, headers=None):
+        self.status = status
+        self._data = data
+        self.headers = headers or {}
+
+    async def json(self, content_type=None):
+        return self._data
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+
+class FakeAiohttpSession:
+    def __init__(self, response):
+        self.response = response
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    def post(self, *args, **kwargs):
+        return self.response
+
+
 def groq_client_with(outcomes):
     """Build a real GroqClient but swap the network SDK for a scripted double."""
     client = bot_module.GroqClient()
@@ -233,6 +265,24 @@ def groq_client_with(outcomes):
 def groq_client_for_model(model, outcomes):
     with mock.patch.object(bot_module, "GROQ_MODEL", model):
         return groq_client_with(outcomes)
+
+
+def cloudflare_client_with(outcomes, model="@cf/meta/llama-3.1-8b-instruct", profiles=None):
+    patches = {
+        "CLOUDFLARE_API_TOKEN": "dummy-cloudflare-token",
+        "CLOUDFLARE_ACCOUNT_ID": "dummy-account-id",
+        "CLOUDFLARE_MODEL": model,
+        "CLOUDFLARE_BASE_URL": "https://example.invalid/ai/v1",
+    }
+    if profiles is not None:
+        patches["CLOUDFLARE_MODEL_PROFILES"] = profiles
+    with mock.patch.multiple(bot_module, **patches):
+        client = bot_module.CloudflareClient()
+    client._ready = True
+    client._cooldown_until = 0.0
+    sdk = FakeGroqSDK(outcomes)
+    client._client = sdk
+    return client, sdk
 
 
 class NewBot:
@@ -578,6 +628,183 @@ class UnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("messages=1", summary)
         self.assertIn("max_completion_tokens=100", summary)
 
+    async def test_cloudflare_payload_is_conservative_by_default(self):
+        adapter = bot_module.CloudflareModelAdapter("@cf/meta/llama-3.1-8b-instruct")
+        payload = adapter.build_payload(
+            [{"role": "user", "content": "hello"}],
+            temperature=0.7, max_completion_tokens=200,
+            response_format={"type": "json_object"}, reasoning_effort="high",
+        )
+        self.assertEqual(
+            set(payload),
+            {"model", "messages", "temperature", "max_completion_tokens", "stream"},
+        )
+        self.assertEqual(payload["max_completion_tokens"], 200)
+
+    async def test_cloudflare_profile_override_enables_vision(self):
+        profiles = (
+            '{"@cf/acme/vision-x": {"supports_vision": true, '
+            '"max_completion_tokens": 2048}}'
+        )
+        with mock.patch.object(bot_module, "CLOUDFLARE_MODEL_PROFILES", profiles):
+            adapter = bot_module.CloudflareModelAdapter("@cf/acme/vision-x")
+        self.assertTrue(adapter.capabilities.supports_vision)
+        payload = adapter.build_payload(
+            [{"role": "user", "content": [
+                {"type": "text", "text": "what"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            ]}],
+            max_completion_tokens=10000,
+        )
+        self.assertIsInstance(payload["messages"][0]["content"], list)
+        self.assertEqual(payload["max_completion_tokens"], 2048)
+
+    async def test_cloudflare_gpt_oss_profile_is_text_only(self):
+        adapter = bot_module.CloudflareModelAdapter("@cf/openai/gpt-oss-120b")
+        self.assertEqual(adapter.capabilities.family, "cloudflare-gpt-oss")
+        self.assertFalse(adapter.capabilities.supports_vision)
+        self.assertTrue(adapter.capabilities.supports_json_object)
+        self.assertEqual(adapter.capabilities.max_completion_tokens, 65536)
+
+    async def test_ai_provider_factory_switches_from_env(self):
+        with mock.patch.object(bot_module, "AI_PROVIDER", "groq"):
+            self.assertIsInstance(bot_module.create_ai_client(), bot_module.GroqClient)
+        with mock.patch.object(bot_module, "AI_PROVIDER", "cloudflare"), mock.patch.multiple(
+            bot_module,
+            CLOUDFLARE_API_TOKEN="dummy",
+            CLOUDFLARE_ACCOUNT_ID="acc",
+            CLOUDFLARE_MODEL="@cf/meta/llama-3.1-8b-instruct",
+            CLOUDFLARE_BASE_URL="https://example.invalid/ai/v1",
+        ):
+            self.assertIsInstance(bot_module.create_ai_client(), bot_module.CloudflareClient)
+        with mock.patch.object(bot_module, "AI_PROVIDER", "nope"):
+            with self.assertRaises(ValueError):
+                bot_module.create_ai_client()
+
+    async def test_cloudflare_chat_success(self):
+        client, sdk = cloudflare_client_with([FakeCompletion("مرحبا من Cloudflare")])
+        result = await client.ask_detailed("sys", [], "hello")
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.text, "مرحبا من Cloudflare")
+        call = sdk.completions.calls[0]
+        self.assertEqual(call["model"], "@cf/meta/llama-3.1-8b-instruct")
+        self.assertEqual(call["messages"][-1], {"role": "user", "content": "hello"})
+
+    async def test_cloudflare_error_details_are_logged_and_redacted(self):
+        with mock.patch.object(bot_module, "CLOUDFLARE_MAX_RETRIES", 0):
+            client, _ = cloudflare_client_with([FakeAPIError(
+                "bad request", 400,
+                body={"error": {
+                    "message": "Invalid parameter api_key=supersecretvalue",
+                    "type": "invalid_request_error", "param": "response_format",
+                }},
+            )])
+            with self.assertLogs("bot", level="WARNING") as captured:
+                result = await client.ask_detailed("sys", [], "hello")
+        self.assertEqual(result.status, "error")
+        logs = "\n".join(captured.output)
+        self.assertIn("invalid_request_error", logs)
+        self.assertIn("response_format", logs)
+        self.assertNotIn("supersecretvalue", logs)
+        self.assertNotIn("hello", logs)
+
+    async def test_cloudflare_native_run_parses_response(self):
+        client, _ = cloudflare_client_with([])
+        response = FakeAiohttpResponse(
+            200, {"success": True, "result": {"response": "native reply"}}
+        )
+        with mock.patch.object(
+            bot_module.aiohttp, "ClientSession", lambda *a, **k: FakeAiohttpSession(response)
+        ), mock.patch.object(bot_module.aiohttp, "ClientTimeout", lambda *a, **k: None):
+            result = await client._native_run(
+                [{"role": "user", "content": "hi"}], 0.5, 100, "chat"
+            )
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.text, "native reply")
+
+    async def test_cloudflare_run_endpoint_mode_routes_to_native(self):
+        client, _ = cloudflare_client_with([])
+        client._use_run_endpoint = True
+        with mock.patch.object(
+            client, "_native_run",
+            new=mock.AsyncMock(return_value=bot_module.AIResponse("native", "ok")),
+        ) as native:
+            result = await client._chat_completion(
+                [{"role": "user", "content": "hi"}], 0.5, 100, "chat"
+            )
+        self.assertEqual(result.text, "native")
+        native.assert_awaited_once()
+
+    async def test_cloudflare_auto_falls_back_to_native_on_400(self):
+        body = {"error": {
+            "message": "chat completions not supported",
+            "type": "invalid_request_error",
+        }}
+        client, _ = cloudflare_client_with([FakeAPIError("bad", 400, body=body)])
+        client._use_run_endpoint = "auto"
+        client._max_retries = 0
+        with mock.patch.object(
+            client, "_native_run",
+            new=mock.AsyncMock(return_value=bot_module.AIResponse("native", "ok")),
+        ) as native:
+            result = await client._chat_completion(
+                [{"role": "user", "content": "hi"}], 0.5, 100, "chat"
+            )
+        self.assertEqual(result.text, "native")
+        native.assert_awaited_once()
+
+    async def test_cloudflare_vision_skipped_for_text_model(self):
+        client, sdk = cloudflare_client_with([], model="@cf/openai/gpt-oss-120b")
+        self.assertFalse(client.supports_vision())
+        self.assertIsNone(await client.ask_vision("sys", "text", b"img", "image/png"))
+        self.assertEqual(sdk.completions.calls, [])
+
+    async def test_cloudflare_facts_drops_json_mode_by_default(self):
+        client, sdk = cloudflare_client_with(
+            [FakeCompletion("{}")], model="@cf/meta/llama-3.1-8b-instruct"
+        )
+        await client.extract_facts("hi", "hello")
+        self.assertNotIn("response_format", sdk.completions.calls[0])
+
+    async def test_cloudflare_native_run_skips_images(self):
+        client, _ = cloudflare_client_with(
+            [], model="@cf/acme/vision-x",
+            profiles='{"@cf/acme/vision-x": {"supports_vision": true}}',
+        )
+        result = await client._native_run(
+            [{"role": "user", "content": [
+                {"type": "text", "text": "what"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            ]}],
+            0.5, 100, "vision",
+        )
+        self.assertEqual(result.status, "error")
+
+    async def test_cloudflare_embedding_client_is_separate(self):
+        with mock.patch.multiple(
+            bot_module,
+            EMBEDDING_PROVIDER="cloudflare",
+            CLOUDFLARE_API_TOKEN="dummy",
+            CLOUDFLARE_ACCOUNT_ID="acc",
+            CLOUDFLARE_BASE_URL="https://example.invalid/ai/v1",
+            CLOUDFLARE_EMBEDDING_MODEL="@cf/baai/bge-base-en-v1.5",
+        ):
+            embedding = bot_module.EmbeddingClient()
+        self.assertTrue(embedding.is_configured())
+        self.assertEqual(embedding.model, "@cf/baai/bge-base-en-v1.5")
+
+        class FakeEmbeddingsAPI:
+            async def create(self, **kwargs):
+                return type("R", (), {
+                    "data": [type("D", (), {"embedding": [0.1, 0.2]})()]
+                })()
+
+        class FakeEmbeddingSDK:
+            embeddings = FakeEmbeddingsAPI()
+
+        embedding._client = FakeEmbeddingSDK()
+        self.assertEqual(await embedding.get_embedding("hi"), [0.1, 0.2])
+
     async def test_mood_images_match_current_state(self):
         cases = {
             "normal": "mood/normal.png", "happy": "mood/happy.png",
@@ -708,8 +935,17 @@ class UnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("class GroqClient", bot_source)
         self.assertIn("GROQ_API_KEY", bot_source)
         self.assertIn("api.groq.com/openai/v1", bot_source)
+        self.assertIn('os.getenv("AI_PROVIDER", "groq")', bot_source)
+        self.assertIn("class BaseAIClient", bot_source)
+        self.assertIn("class CloudflareClient", bot_source)
+        self.assertIn("class GroqClient", bot_source)
+        self.assertNotRegex(bot_source, r"CLOUDFLARE_API_TOKEN\s*=\s*[\"'][^\"']{12,}")
         env_example = (PROJECT_DIR / ".env.example").read_text(encoding="utf-8")
-        for key in ("GROQ_API_KEY", "GROQ_MODEL", "GROQ_BASE_URL", "GROQ_REQUEST_TIMEOUT"):
+        for key in (
+            "AI_PROVIDER", "GROQ_API_KEY", "GROQ_MODEL", "GROQ_BASE_URL",
+            "GROQ_REQUEST_TIMEOUT", "CLOUDFLARE_API_TOKEN",
+            "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_MODEL",
+        ):
             self.assertIn(key, env_example)
         self.assertNotRegex(env_example, r"gsk_[0-9A-Za-z]{20,}")
 
