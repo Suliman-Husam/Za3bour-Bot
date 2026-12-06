@@ -1,7 +1,13 @@
-discord.py
-aiohttp
-python-dotenv
-requests
-zoneinfo
-flask
+discord.py>=2.3.0
+python-dotenv>=1.0.0
+# OpenAI-compatible client used to talk to GroqCloud
+openai>=1.0.0
 asyncpg
+# Optional: embeddings for RAG only (Groq has no embeddings endpoint)
+google-genai>=1.0.0
+pgvector
+Pillow
+aiohttp>=3.9.0
+# Legacy main-branch tooling (casino / economy scripts)
+requests
+flask

@@ -1,0 +1,75 @@
+{
+    "1236699128843599933": {
+        "name": "suli_hx",
+        "interaction_count": 96,
+        "favorite_games": [],
+        "last_seen": "2026-08-09T20:48:46.215919+00:00"
+    },
+    "1467491976457883792": {
+        "name": "lara_xy",
+        "interaction_count": 83,
+        "favorite_games": [],
+        "last_seen": "2026-08-09T20:47:18.117266+00:00"
+    },
+    "1529486728396673165": {
+        "name": "mostfa0567",
+        "interaction_count": 33,
+        "favorite_games": [],
+        "last_seen": "2026-08-09T20:40:27.273709+00:00"
+    },
+    "959939812226371654": {
+        "name": "hexe._.ss33",
+        "interaction_count": 4,
+        "favorite_games": [],
+        "last_seen": "2026-08-09T16:02:02.306939+00:00"
+    },
+    "310140472050057218": {
+        "name": "kagumara",
+        "interaction_count": 20,
+        "favorite_games": [],
+        "last_seen": "2026-08-09T20:38:11.570695+00:00"
+    },
+    "1239983478406123542:1236699128843599933": {
+        "guild_id": 1239983478406123542,
+        "user_id": 1236699128843599933,
+        "username": "suli_hx",
+        "display_name": "Suli",
+        "first_seen": "2026-08-09T21:09:25.654918+00:00",
+        "last_seen": "2026-08-09T21:10:44.970632+00:00",
+        "interaction_count": 3,
+        "interests": [],
+        "preferences": {},
+        "communication_style": "normal",
+        "known_topics": [
+            "حبيبي",
+            "والله",
+            "مذوق",
+            "بتعرف",
+            "وحدة",
+            "اسمها",
+            "lara"
+        ],
+        "notes": [],
+        "summary": "عضو في السيرفر. عدد التفاعلات: 1."
+    },
+    "1239983478406123542:1467491976457883792": {
+        "guild_id": 1239983478406123542,
+        "user_id": 1467491976457883792,
+        "username": "lara_xy",
+        "display_name": "Lara",
+        "first_seen": "2026-08-09T21:10:12.059113+00:00",
+        "last_seen": "2026-08-09T21:12:17.261774+00:00",
+        "interaction_count": 2,
+        "interests": [],
+        "preferences": {},
+        "communication_style": "normal",
+        "known_topics": [
+            "هاايييي",
+            "بتعرف",
+            "hexe",
+            "ss33"
+        ],
+        "notes": [],
+        "summary": "عضو في السيرفر. عدد التفاعلات: 1."
+    }
+}
