@@ -1,5 +1,9 @@
 # Za3bour AI - GroqCloud Migration
 
+> **Update:** the AI layer now also supports **Cloudflare Workers AI** through
+> `AI_PROVIDER=cloudflare`. See `README_CLOUDFLARE_PROVIDER.md`. The Groq setup
+> below stays the default and is unchanged.
+
 ## Summary (ملخص)
 
 Za3bour now runs its AI on **GroqCloud** using the OpenAI-compatible endpoint.
