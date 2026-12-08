@@ -2130,7 +2130,8 @@ def summarize_chat_payload(payload: Dict[str, Any]) -> str:
         f"stream={payload.get('stream')} response_format={response_format.get('type')} "
         f"reasoning_effort={extra.get('reasoning_effort')} "
         f"reasoning_format={extra.get('reasoning_format')} "
-        f"include_reasoning={extra.get('include_reasoning')}"
+        f"include_reasoning={extra.get('include_reasoning')} "
+        f"chat_template_kwargs={extra.get('chat_template_kwargs')}"
     )
 
 
@@ -2255,6 +2256,10 @@ class GroqModelAdapter:
 class CloudflareModelAdapter:
     """Capability-aware payload builder for Workers AI chat models."""
 
+    # Cloudflare documents chat_template_kwargs for these models. Keep the
+    # list exact so a parameter for one model is never sent to another.
+    THINKING_DISABLED_MODELS = frozenset({"@cf/google/gemma-4-26b-a4b-it"})
+
     def __init__(self, model: str):
         self.model = (model or "").strip()
         self.capabilities = resolve_cloudflare_capabilities(self.model)
@@ -2356,6 +2361,11 @@ class CloudflareModelAdapter:
                 extra["include_reasoning"] = str(include_reasoning).lower() in ("1", "true", "yes", "on")
             else:
                 self._drop("include_reasoning", "not supported by this model")
+
+        if self.model.strip().lower() in self.THINKING_DISABLED_MODELS:
+            # Official Workers AI input schema: enable_thinking defaults to
+            # true for Gemma 4; false disables reasoning tokens entirely.
+            extra.setdefault("chat_template_kwargs", {})["enable_thinking"] = False
 
         if extra:
             payload["extra_body"] = extra
@@ -3081,6 +3091,9 @@ class CloudflareClient(BaseAIClient):
             "max_tokens": payload.get("max_completion_tokens", 3000),
             "temperature": payload.get("temperature", 1.0),
         }
+        native_extra = payload.get("extra_body") or {}
+        if native_extra.get("chat_template_kwargs"):
+            base_payload["chat_template_kwargs"] = native_extra["chat_template_kwargs"]
         attempts = self._max_retries + 1
         prompt_retry = False
         for attempt in range(1, attempts + 1):
