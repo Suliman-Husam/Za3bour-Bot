@@ -14,7 +14,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from difflib import SequenceMatcher
-from typing import Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 # ---------------------------------------------------------------------------
 # Save intent detection
@@ -213,3 +213,255 @@ def looks_like_secret(text: str) -> bool:
     if any(marker in lowered for marker in markers):
         return True
     return bool(re.search(r"\b(?:\d[ -]?){13,19}\b", text or ""))
+
+
+# ---------------------------------------------------------------------------
+# Fact lifecycle: versions, corrections, conflicts
+# ---------------------------------------------------------------------------
+
+FACT_STATUSES: Tuple[str, ...] = (
+    "active", "superseded", "disputed", "retracted", "pending_verification",
+)
+# Facts the member stated themselves outrank AI guesses.
+USER_AUTHORED_SOURCES = frozenset({"user", "user_explicit", "user_correction"})
+
+
+@dataclass(frozen=True)
+class FactWritePlan:
+    """Pure decision for one fact write, executed by database.py."""
+
+    action: str  # insert | touch | supersede | retract | dispute | ignore
+    status: str
+    version: int
+    archive_current: bool
+    importance: float = 0.5
+
+
+def plan_fact_write(
+    current: Optional[dict],
+    incoming_value: str,
+    incoming_status: str = "active",
+    source: str = "ai",
+    confidence: float = 0.8,
+    importance: float = 0.5,
+) -> FactWritePlan:
+    """Decide whether to insert, touch, supersede, retract or dispute a fact.
+
+    The current row is never destroyed: superseding archives it in
+    user_fact_history first. An AI guess never overwrites what the member
+    explicitly said unless it is almost certain.
+    """
+    value = (incoming_value or "").strip()[:300]
+    status = incoming_status if incoming_status in FACT_STATUSES else "active"
+    if not current:
+        return FactWritePlan("insert", status, 1, False, importance)
+    old_value = str(current.get("fact_value", ""))
+    old_status = str(current.get("status") or "active")
+    old_source = str(current.get("source") or "")
+    old_version = int(current.get("version") or 1)
+
+    if status in ("retracted", "disputed") and old_status != status:
+        action = "retract" if status == "retracted" else "dispute"
+        return FactWritePlan(action, status, old_version + 1, True, importance)
+    if normalize_fact_text(old_value) == normalize_fact_text(value) and old_status == status:
+        return FactWritePlan("touch", status, old_version, False, importance)
+    if old_source in USER_AUTHORED_SOURCES and source == "ai" and confidence < 0.95 and old_status == "active":
+        # Keep the member's statement; discard the model's conflicting guess.
+        return FactWritePlan("ignore", old_status, old_version, False, importance)
+    return FactWritePlan("supersede", status, old_version + 1, True, importance)
+
+
+_GENERIC_FACT_TOKENS = frozenset({
+    "games", "game", "العاب", "ألعاب", "فيلم", "افلام", "أفلام",
+    "likes", "يحب", "بتحب", "احب", "أحب",
+})
+
+_ARABIC_PUNCT = "،,.!؟?:؛()[]{}«»\"'"
+
+
+def _words(text: str) -> set:
+    """Normalized word set with Arabic/Latin punctuation stripped."""
+    words = set()
+    for token in normalize_fact_text(text).split():
+        cleaned = token.strip(_ARABIC_PUNCT)
+        if cleaned:
+            words.add(cleaned)
+    return words
+
+
+def remove_fact_items(existing: str, items: Sequence[str]) -> str:
+    """Remove the mentioned items from a comma-separated fact value."""
+    targets: List[str] = []
+    for item in items or ():
+        for token in _words(item):
+            if len(token) >= 4 and token not in _GENERIC_FACT_TOKENS:
+                targets.append(token)
+    kept: List[str] = []
+    for piece in re.split(r"[,،]", existing or ""):
+        text = piece.strip()
+        if not text:
+            continue
+        norm = normalize_fact_text(text)
+        if any(target in norm for target in targets):
+            continue
+        kept.append(text)
+    return ", ".join(kept)
+
+
+_KEY_HINTS: Dict[str, Tuple[str, ...]] = {
+    "name": ("اسمي", "اسم", "name"),
+    "favorite_games": ("لعبة", "ألعاب", "العاب", "games"),
+    "interests": ("اهتمام", "مهتم", "interest"),
+    "personal_note": ("معلومة", "ملاحظة", "note"),
+    "favorite_movies": ("فيلم", "أفلام", "movie"),
+}
+
+
+def score_fact_match(text: str, fact_key: str, fact_value: str) -> float:
+    """How likely is a correction message to be about this fact (0..1)?"""
+    hay_tokens = _words(text)
+    value_tokens = _words(fact_value)
+    key_tokens = _words(fact_key.replace("_", " "))
+    if not hay_tokens:
+        return 0.0
+    value_joined = " ".join(sorted(value_tokens))
+    hay_joined = " ".join(sorted(hay_tokens))
+    score = 0.0
+    if value_tokens and value_joined in hay_joined:
+        score = 1.0
+    else:
+        score = len(hay_tokens & value_tokens) / max(1, len(value_tokens))
+        distinctive = {
+            token for token in value_tokens
+            if len(token) >= 4 and token not in _GENERIC_FACT_TOKENS
+        }
+        if distinctive & hay_tokens:
+            # One specific game/name match is a strong signal on its own.
+            score = max(score, 0.6)
+    if key_tokens & hay_tokens:
+        score += 0.25
+    for hint in _KEY_HINTS.get(fact_key, ()):
+        if _words(hint) & hay_tokens:
+            score += 0.5
+            break
+    return min(1.0, score)
+
+
+@dataclass(frozen=True)
+class CorrectionIntent:
+    is_correction: bool
+    kind: str = "update"  # update | retract | dispute
+    hint: str = ""
+    matched_marker: Optional[str] = None
+
+
+_CORRECTION_RETRACT_MARKERS: Tuple[str, ...] = (
+    "كانت مزحة", "مزحة بس", "مو صحيح", "مش صحيح", "غير صحيح",
+    "ما هو صحيح", "ما هي صحيحة", "كذب", "انسي", "انسى", "امسح",
+    "احذف", "الغيه", "ألغيه", "بطلت",
+)
+_CORRECTION_UPDATE_MARKERS: Tuple[str, ...] = (
+    "صحح", "صحّح", "تصحيح", "الصحيح", "غلط", "خطأ", "غلطت",
+    "لم أعد", "ما عاد", "توقفت", "تغير رأيي", "تغيّر رأيي",
+    "اسمي الصحيح", "مش اسمي", "ليس اسمي", "مو هيك", "مش هيك", "بدل", "عدل",
+)
+
+
+def _strip_markers(text: str, markers: Sequence[str]) -> str:
+    value = text or ""
+    for marker in sorted(markers, key=len, reverse=True):
+        value = re.sub(re.escape(marker), " ", value, flags=re.I)
+    return " ".join(value.split()).strip(" :،,.!؟?")
+
+
+def clean_correction_hint(hint: str) -> str:
+    """Remove filler/negation left around the real new value."""
+    value = (hint or "").strip(" :،,.!؟?")
+    for _ in range(2):
+        value = re.sub(
+            r"^(?:لا|لأ|مش|مو|هذا|هذه|هيك|هاد|يا|بس)[\s،,.:!؟?]*", "", value
+        ).strip(" :،,.!؟?")
+    value = re.sub(r"^(?:اسمي|اسمى|الاسم)\s+(?:هو\s+)?", "", value).strip()
+    value = re.sub(
+        r"^(?:لعبتي المفضلة|ألعابي المفضلة|اللعبة المفضلة)\s+(?:هي\s+)?", "", value
+    ).strip()
+    return value
+
+
+def detect_correction_request(text: str) -> CorrectionIntent:
+    """Detect a natural-language correction without touching any storage."""
+    normalized = normalize_fact_text(text)
+    if not normalized:
+        return CorrectionIntent(False)
+    for marker in _CORRECTION_RETRACT_MARKERS:
+        if normalize_fact_text(marker) in normalized:
+            hint = clean_correction_hint(
+                _strip_markers(text, _CORRECTION_RETRACT_MARKERS + _CORRECTION_UPDATE_MARKERS)
+            )
+            kind = "retract"
+            # "مو صحيح، اسمي محمد" is an update, not a retraction.
+            if hint and len(normalize_fact_text(hint).split()) >= 1:
+                kind = "update"
+            return CorrectionIntent(True, kind, hint, marker)
+    for marker in _CORRECTION_UPDATE_MARKERS:
+        if normalize_fact_text(marker) in normalized:
+            hint = clean_correction_hint(
+                _strip_markers(text, _CORRECTION_UPDATE_MARKERS + _CORRECTION_RETRACT_MARKERS)
+            )
+            return CorrectionIntent(True, "update", hint, marker)
+    return CorrectionIntent(False)
+
+
+def looks_like_new_value(hint: str) -> bool:
+    """Reject noise left after removing correction markers."""
+    normalized = normalize_fact_text(hint)
+    if len(normalized) < 2:
+        return False
+    noise = {
+        "هذا", "هيك", "هالشي", "هاي", "هاد", "القديمة", "القديم",
+        "الصحيح", "ما حفظته", "عن ي", "شو", "شي", "اسمي", "الاسم",
+        "لعبتي", "العابي", "ألعابي",
+    }
+    return normalized not in noise
+
+
+# ---------------------------------------------------------------------------
+# Episodic salience: decide what deserves to become a remembered event
+# ---------------------------------------------------------------------------
+
+EPISODE_SIGNALS: Tuple[str, ...] = (
+    "ههه", "ضحك", "😂", "🤣", "موقف", "صار", "تذكر", "تذكّر",
+    "وعد", "وعدتك", "اتفقنا", "خلّصت", "خلصت", "فزت", "خسرت",
+    "أول مرة", "اول مره", "أخيراً", "أخيرا", "عيد ميلاد", "مبروك",
+    "سافر", "رجع", "اشتريت", "جربت", "لعبت معك", "مشترك", "فعالية",
+)
+
+EXPLICIT_EPISODE_MARKERS: Tuple[str, ...] = (
+    "احفظ هذا الموقف", "احفظ هالموقف", "تذكر هذا الموقف", "تذكّر هذا الموقف",
+    "remember this moment", "save this memory",
+)
+
+
+def wants_episode_saved(text: str) -> bool:
+    normalized = normalize_fact_text(text)
+    return any(normalize_fact_text(marker) in normalized for marker in EXPLICIT_EPISODE_MARKERS)
+
+
+def episode_salience(texts: Sequence[str], participant_count: int = 1) -> float:
+    """0..1 score for 'is this worth remembering later?'.
+
+    Deliberately cheap and deterministic: no AI call is spent on deciding
+    whether to spend an AI call.
+    """
+    joined = " ".join(texts or ()).lower()
+    if not joined.strip():
+        return 0.0
+    score = min(0.35, len(texts or ()) * 0.05)
+    score += min(0.25, max(0, participant_count) * 0.10)
+    hits = sum(1 for signal in EPISODE_SIGNALS if signal in joined)
+    score += min(0.35, hits * 0.07)
+    if len(joined) > 400:
+        score += 0.10
+    if wants_episode_saved(joined):
+        score = 1.0
+    return round(min(1.0, score), 3)

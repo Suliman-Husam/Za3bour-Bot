@@ -168,6 +168,56 @@ class UserProfileDB:
         );
         CREATE INDEX IF NOT EXISTS idx_user_facts_user ON user_facts (guild_id, user_id);
 
+        -- Fact versioning: the current row stays in user_facts, every previous
+        -- version is archived here (append-only, never deleted by the bot).
+        CREATE TABLE IF NOT EXISTS user_fact_history (
+            id BIGSERIAL PRIMARY KEY,
+            guild_id BIGINT NOT NULL,
+            user_id BIGINT NOT NULL,
+            fact_key TEXT NOT NULL,
+            fact_value TEXT NOT NULL,
+            confidence REAL,
+            source TEXT,
+            share_scope TEXT,
+            status TEXT,
+            version INTEGER,
+            reason TEXT,
+            source_message_id BIGINT,
+            recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+        CREATE INDEX IF NOT EXISTS idx_user_fact_history_user
+            ON user_fact_history (guild_id, user_id, fact_key, recorded_at DESC);
+
+        -- Episodic memory: important events, summarized (never raw transcripts).
+        CREATE TABLE IF NOT EXISTS memory_episodes (
+            id BIGSERIAL PRIMARY KEY,
+            guild_id BIGINT NOT NULL,
+            channel_id BIGINT,
+            owner_user_id BIGINT NOT NULL,
+            event_type TEXT NOT NULL DEFAULT 'conversation',
+            title TEXT NOT NULL DEFAULT '',
+            summary TEXT NOT NULL,
+            participants BIGINT[] NOT NULL DEFAULT '{}',
+            source_message_ids BIGINT[] NOT NULL DEFAULT '{}',
+            importance REAL NOT NULL DEFAULT 0.5,
+            confidence REAL NOT NULL DEFAULT 0.7,
+            visibility_scope TEXT NOT NULL DEFAULT 'participants',
+            related_fact_keys TEXT[] NOT NULL DEFAULT '{}',
+            related_episode_ids BIGINT[] NOT NULL DEFAULT '{}',
+            content_hash TEXT NOT NULL UNIQUE,
+            embedding VECTOR(768),
+            event_timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            last_accessed_at TIMESTAMPTZ,
+            access_count INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_memory_episodes_guild
+            ON memory_episodes (guild_id, event_timestamp DESC);
+        CREATE INDEX IF NOT EXISTS idx_memory_episodes_participants
+            ON memory_episodes USING GIN (participants);
+        CREATE INDEX IF NOT EXISTS idx_memory_episodes_embedding
+            ON memory_episodes USING hnsw (embedding vector_cosine_ops);
+
         CREATE TABLE IF NOT EXISTS conversation_summaries (
             id BIGSERIAL PRIMARY KEY,
             guild_id BIGINT NOT NULL,
@@ -281,11 +331,141 @@ class UserProfileDB:
             created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
             claimed_at TIMESTAMPTZ
         );
+
+        -- Privacy: one diary post per guild per 12h slot (survives restarts).
+        CREATE TABLE IF NOT EXISTS diary_posts (
+            guild_id BIGINT NOT NULL,
+            slot_key TEXT NOT NULL,
+            message_id BIGINT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (guild_id, slot_key)
+        );
         """
         async with self.pool.acquire() as conn:
             await conn.execute(ddl)
         logger.info("✅ Database schema ready (incl. RAG, Lifestyle, Proactive).")
         await self._apply_safe_migrations()
+
+    async def has_diary_post(self, guild_id: int, slot_key: str) -> bool:
+        """True when this guild already posted its diary for this 12h slot."""
+        if self.pool is None or not slot_key: return False
+        try:
+            async with self.pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    "SELECT 1 FROM diary_posts WHERE guild_id=$1 AND slot_key=$2",
+                    guild_id, slot_key,
+                )
+                return row is not None
+        except Exception as e:
+            logger.error(f"has_diary_post error: {type(e).__name__}")
+            return False
+
+    async def record_diary_post(self, guild_id: int, slot_key: str, message_id: Optional[int] = None) -> bool:
+        """Record a sent diary entry; the primary key prevents duplicates."""
+        if self.pool is None or not slot_key: return False
+        try:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    "INSERT INTO diary_posts (guild_id, slot_key, message_id) VALUES ($1,$2,$3) "
+                    "ON CONFLICT (guild_id, slot_key) DO NOTHING",
+                    guild_id, slot_key, message_id,
+                )
+            return True
+        except Exception as e:
+            logger.error(f"record_diary_post error: {type(e).__name__}")
+            return False
+
+    # ------------------------------------------------------------------
+    # Episodic memory (summarized events, per-member visibility)
+    # ------------------------------------------------------------------
+    async def save_memory_episode(
+        self, guild_id: int, owner_user_id: int, summary: str,
+        embedding: Optional[List[float]] = None,
+        participants: Optional[List[int]] = None,
+        channel_id: Optional[int] = None, event_type: str = "conversation",
+        title: str = "", source_message_ids: Optional[List[int]] = None,
+        importance: float = 0.5, confidence: float = 0.7,
+        visibility_scope: str = "participants",
+        related_fact_keys: Optional[List[str]] = None,
+        content_hash: Optional[str] = None,
+    ) -> Optional[int]:
+        """Store one summarized event; duplicate content is ignored atomically."""
+        if self.pool is None or not summary: return None
+        scope = visibility_scope if visibility_scope in ("private", "participants", "server_public") else "participants"
+        members = sorted({int(x) for x in (participants or [owner_user_id])})
+        if int(owner_user_id) not in members: members.append(int(owner_user_id))
+        sources = [int(x) for x in (source_message_ids or [])]
+        if not content_hash:
+            import hashlib
+            content_hash = hashlib.sha1(
+                ("|".join(str(x) for x in sorted(sources)) + summary[:200]).encode("utf-8")
+            ).hexdigest()
+        try:
+            async with self.pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    """
+                    INSERT INTO memory_episodes
+                        (guild_id, channel_id, owner_user_id, event_type, title, summary,
+                         participants, source_message_ids, importance, confidence,
+                         visibility_scope, related_fact_keys, content_hash, embedding)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+                    ON CONFLICT (content_hash) DO NOTHING
+                    RETURNING id
+                    """,
+                    guild_id, channel_id, owner_user_id, event_type, title[:200],
+                    summary[:2000], members, sources, importance, confidence,
+                    scope, [str(k)[:60] for k in (related_fact_keys or [])][:20],
+                    content_hash, embedding,
+                )
+                return int(row["id"]) if row else None
+        except Exception as e:
+            logger.error(f"save_memory_episode error: {type(e).__name__}")
+            return None
+
+    async def search_memory_episodes(
+        self, guild_id: int, viewer_id: int, query_embedding: List[float],
+        limit: int = 3, max_distance: float = 0.60,
+    ) -> List[Dict[str, Any]]:
+        """Only episodes the viewer participated in, owns, or that are public."""
+        if self.pool is None or not query_embedding: return []
+        try:
+            async with self.pool.acquire() as conn:
+                rows = await conn.fetch(
+                    """
+                    SELECT id, title, summary, event_type, participants, importance,
+                           visibility_scope, event_timestamp,
+                           (embedding <=> $2) AS distance
+                    FROM memory_episodes
+                    WHERE guild_id=$1 AND embedding IS NOT NULL
+                      AND (embedding <=> $2) <= $5
+                      AND (
+                          visibility_scope='server_public'
+                          OR $3 = ANY(participants)
+                          OR (visibility_scope='private' AND owner_user_id=$3)
+                      )
+                    ORDER BY embedding <=> $2
+                    LIMIT $4
+                    """,
+                    guild_id, query_embedding, viewer_id, limit, max_distance,
+                )
+                return [dict(r) for r in rows]
+        except Exception as e:
+            logger.error(f"search_memory_episodes error: {type(e).__name__}")
+            return []
+
+    async def touch_memory_episodes(self, episode_ids: List[int]) -> bool:
+        if self.pool is None or not episode_ids: return False
+        try:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    "UPDATE memory_episodes SET last_accessed_at=NOW(), "
+                    "access_count=access_count+1 WHERE id = ANY($1::bigint[])",
+                    [int(x) for x in episode_ids],
+                )
+            return True
+        except Exception as e:
+            logger.error(f"touch_memory_episodes error: {type(e).__name__}")
+            return False
 
     async def _apply_safe_migrations(self):
         if self.pool is None: return
@@ -295,6 +475,13 @@ class UserProfileDB:
             "ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS interests JSONB NOT NULL DEFAULT '[]'::jsonb",
             # V7: sharing scope for remembered facts. Additive only.
             "ALTER TABLE user_facts ADD COLUMN IF NOT EXISTS share_scope TEXT NOT NULL DEFAULT 'private'",
+            # Fact versioning / correction protocol. Additive, idempotent.
+            "ALTER TABLE user_facts ADD COLUMN IF NOT EXISTS category TEXT NOT NULL DEFAULT 'general'",
+            "ALTER TABLE user_facts ADD COLUMN IF NOT EXISTS importance REAL NOT NULL DEFAULT 0.5",
+            "ALTER TABLE user_facts ADD COLUMN IF NOT EXISTS source_message_id BIGINT",
+            "ALTER TABLE user_facts ADD COLUMN IF NOT EXISTS version INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE user_facts ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active'",
+            "ALTER TABLE user_facts ADD COLUMN IF NOT EXISTS superseded_at TIMESTAMPTZ",
         ]
         async with self.pool.acquire() as conn:
             for sql in migrations:
@@ -571,8 +758,18 @@ class UserProfileDB:
         try:
             async with self.pool.acquire() as conn:
                 async with conn.transaction():
-                    for t in ("user_profiles", "user_memories", "user_interests", "user_preferences", "user_recent_topics", "user_mood_state", "moderation_events", "daily_mood_state", "user_facts", "conversation_summaries"):
+                    for t in ("user_profiles", "user_memories", "user_interests", "user_preferences", "user_recent_topics", "user_mood_state", "moderation_events", "daily_mood_state", "user_facts", "user_fact_history", "conversation_summaries"):
                         await conn.execute(f"DELETE FROM {t} WHERE guild_id=$1 AND user_id=$2", guild_id, user_id)
+                    # Episodes owned by the member go; shared ones just lose them.
+                    await conn.execute(
+                        "DELETE FROM memory_episodes WHERE guild_id=$1 AND owner_user_id=$2",
+                        guild_id, user_id,
+                    )
+                    await conn.execute(
+                        "UPDATE memory_episodes SET participants = array_remove(participants, $2) "
+                        "WHERE guild_id=$1 AND $2 = ANY(participants)",
+                        guild_id, user_id,
+                    )
             return True
         except Exception as e:
             logger.error(f"delete_user_profile error: {type(e).__name__}")
@@ -596,35 +793,140 @@ class UserProfileDB:
             logger.error(f"search_user_by_name error: {type(e).__name__}")
             return None
 
-    async def save_user_fact(self, guild_id: int, user_id: int, fact_key: str, fact_value: str, confidence: float = 0.8, source: str = "ai", share_scope: str = "private") -> bool:
+    async def save_user_fact(self, guild_id: int, user_id: int, fact_key: str, fact_value: str, confidence: float = 0.8, source: str = "ai", share_scope: str = "private", category: str = "general", importance: float = 0.5, source_message_id: Optional[int] = None, status: str = "active", reason: Optional[str] = None) -> bool:
+        """Versioned write: the previous value is archived before any change."""
         if self.pool is None or not fact_key or not fact_value: return False
+        from memory_core import plan_fact_write
         scope = share_scope if share_scope in ("private", "on_ask", "public") else "private"
+        key = fact_key.strip().lower()[:60]
+        value = fact_value.strip()[:300]
         try:
             async with self.pool.acquire() as conn:
-                await conn.execute(
-                    """
-                    INSERT INTO user_facts (guild_id, user_id, fact_key, fact_value, confidence, source, share_scope)
-                    VALUES ($1,$2,$3,$4,$5,$6,$7)
-                    ON CONFLICT (guild_id, user_id, fact_key) DO UPDATE SET
-                        fact_value = EXCLUDED.fact_value,
-                        confidence = GREATEST(user_facts.confidence, EXCLUDED.confidence),
-                        source = EXCLUDED.source,
-                        share_scope = EXCLUDED.share_scope,
-                        updated_at = NOW()
-                    """,
-                    guild_id, user_id, fact_key.strip().lower()[:60], fact_value.strip()[:300], confidence, source, scope
-                )
-            return True
+                async with conn.transaction():
+                    row = await conn.fetchrow(
+                        "SELECT fact_value, confidence, source, share_scope, status, version "
+                        "FROM user_facts WHERE guild_id=$1 AND user_id=$2 AND fact_key=$3 FOR UPDATE",
+                        guild_id, user_id, key,
+                    )
+                    plan = plan_fact_write(
+                        dict(row) if row else None, value, incoming_status=status,
+                        source=source, confidence=confidence, importance=importance,
+                    )
+                    if plan.action == "insert":
+                        await conn.execute(
+                            """
+                            INSERT INTO user_facts
+                                (guild_id, user_id, fact_key, fact_value, confidence, source,
+                                 share_scope, category, importance, source_message_id, version, status)
+                            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+                            """,
+                            guild_id, user_id, key, value, confidence, source, scope,
+                            category, importance, source_message_id, plan.version, plan.status,
+                        )
+                        return True
+                    old = dict(row)
+                    if plan.action == "ignore":
+                        logger.info(
+                            f"[MEMORY] Kept member-authored fact '{key}' over a conflicting AI guess"
+                        )
+                        return False
+                    if plan.action == "touch":
+                        await conn.execute(
+                            "UPDATE user_facts SET confidence=GREATEST(confidence,$4), "
+                            "importance=GREATEST(importance,$5), updated_at=NOW(), "
+                            "source_message_id=COALESCE($6, source_message_id) "
+                            "WHERE guild_id=$1 AND user_id=$2 AND fact_key=$3",
+                            guild_id, user_id, key, confidence, importance, source_message_id,
+                        )
+                        return True
+                    if plan.archive_current:
+                        await conn.execute(
+                            """
+                            INSERT INTO user_fact_history
+                                (guild_id, user_id, fact_key, fact_value, confidence, source,
+                                 share_scope, status, version, reason, source_message_id)
+                            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+                            """,
+                            guild_id, user_id, key, old.get("fact_value"),
+                            old.get("confidence"), old.get("source"), old.get("share_scope"),
+                            old.get("status"), old.get("version"), reason or f"superseded_by:{source}",
+                            source_message_id,
+                        )
+                    # Retraction/dispute keep the last known value but change status.
+                    new_value = old.get("fact_value") if plan.action in ("retract", "dispute") else value
+                    await conn.execute(
+                        """
+                        UPDATE user_facts SET fact_value=$4, confidence=$5, source=$6,
+                            share_scope=$7, category=$8, importance=$9,
+                            source_message_id=$10, version=$11, status=$12,
+                            superseded_at=CASE WHEN $12 IN ('superseded','retracted')
+                                               THEN NOW() ELSE NULL END,
+                            updated_at=NOW()
+                        WHERE guild_id=$1 AND user_id=$2 AND fact_key=$3
+                        """,
+                        guild_id, user_id, key, new_value, confidence, source, scope,
+                        category, importance, source_message_id, plan.version, plan.status,
+                    )
+                    return True
         except Exception as e:
             logger.error(f"save_user_fact error: {type(e).__name__}")
             return False
+
+    async def update_user_fact_status(self, guild_id: int, user_id: int, fact_key: str, status: str, reason: Optional[str] = None, source_message_id: Optional[int] = None) -> bool:
+        """Retract, dispute or restore one fact without losing its history."""
+        from memory_core import FACT_STATUSES
+        if self.pool is None or status not in FACT_STATUSES: return False
+        try:
+            async with self.pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    "SELECT fact_value FROM user_facts WHERE guild_id=$1 AND user_id=$2 AND fact_key=$3",
+                    guild_id, user_id, fact_key,
+                )
+            if row is None: return False
+            return await self.save_user_fact(
+                guild_id, user_id, fact_key, row["fact_value"], confidence=1.0,
+                source="user_correction", status=status, reason=reason,
+                source_message_id=source_message_id,
+            )
+        except Exception as e:
+            logger.error(f"update_user_fact_status error: {type(e).__name__}")
+            return False
+
+    async def get_user_fact_history(self, guild_id: int, user_id: int, fact_key: Optional[str] = None, limit: int = 20) -> List[Dict[str, Any]]:
+        """Every archived version, newest first; current rows are in user_facts."""
+        if self.pool is None: return []
+        try:
+            async with self.pool.acquire() as conn:
+                if fact_key:
+                    rows = await conn.fetch(
+                        "SELECT fact_key, fact_value, confidence, source, share_scope, status, "
+                        "version, reason, recorded_at FROM user_fact_history "
+                        "WHERE guild_id=$1 AND user_id=$2 AND fact_key=$3 "
+                        "ORDER BY recorded_at DESC LIMIT $4",
+                        guild_id, user_id, fact_key, limit,
+                    )
+                else:
+                    rows = await conn.fetch(
+                        "SELECT fact_key, fact_value, confidence, source, share_scope, status, "
+                        "version, reason, recorded_at FROM user_fact_history "
+                        "WHERE guild_id=$1 AND user_id=$2 "
+                        "ORDER BY recorded_at DESC LIMIT $3",
+                        guild_id, user_id, limit,
+                    )
+                return [dict(r) for r in rows]
+        except Exception as e:
+            logger.error(f"get_user_fact_history error: {type(e).__name__}")
+            return []
 
     async def get_user_facts(self, guild_id: int, user_id: int, limit: int = 30) -> List[Dict[str, Any]]:
         if self.pool is None: return []
         try:
             async with self.pool.acquire() as conn:
                 rows = await conn.fetch(
-                    "SELECT fact_key, fact_value, confidence, updated_at FROM user_facts WHERE guild_id=$1 AND user_id=$2 ORDER BY confidence DESC, updated_at DESC LIMIT $3",
+                    "SELECT fact_key, fact_value, confidence, source, share_scope, status, "
+                    "version, category, importance, updated_at FROM user_facts "
+                    "WHERE guild_id=$1 AND user_id=$2 AND status NOT IN ('superseded','retracted') "
+                    "ORDER BY confidence DESC, importance DESC, updated_at DESC LIMIT $3",
                     guild_id, user_id, limit
                 )
                 return [dict(r) for r in rows]
@@ -717,12 +1019,19 @@ class UserProfileDB:
             async with self.pool.acquire() as conn:
                 if viewer_id == user_id:
                     rows = await conn.fetch(
-                        "SELECT fact_key, fact_value, confidence, share_scope, updated_at FROM user_facts WHERE guild_id=$1 AND user_id=$2 ORDER BY confidence DESC, updated_at DESC LIMIT $3",
+                        "SELECT fact_key, fact_value, confidence, share_scope, status, version, updated_at "
+                        "FROM user_facts WHERE guild_id=$1 AND user_id=$2 "
+                        "AND status NOT IN ('superseded','retracted') "
+                        "ORDER BY confidence DESC, updated_at DESC LIMIT $3",
                         guild_id, user_id, limit
                     )
                 else:
                     rows = await conn.fetch(
-                        "SELECT fact_key, fact_value, confidence, share_scope, updated_at FROM user_facts WHERE guild_id=$1 AND user_id=$2 AND share_scope IN ('on_ask','public') ORDER BY confidence DESC, updated_at DESC LIMIT $3",
+                        "SELECT fact_key, fact_value, confidence, share_scope, status, version, updated_at "
+                        "FROM user_facts WHERE guild_id=$1 AND user_id=$2 "
+                        "AND share_scope IN ('on_ask','public') "
+                        "AND status NOT IN ('superseded','retracted') "
+                        "ORDER BY confidence DESC, updated_at DESC LIMIT $3",
                         guild_id, user_id, limit
                     )
                 return [dict(r) for r in rows]
@@ -730,7 +1039,7 @@ class UserProfileDB:
             logger.error(f"get_user_facts_for_viewer error: {type(e).__name__}")
             return []
 
-    async def upsert_preference_fact(self, guild_id: int, user_id: int, fact_key: str, fact_value: str, share_scope: str = "private", confidence: float = 0.95, source: str = "user") -> bool:
+    async def upsert_preference_fact(self, guild_id: int, user_id: int, fact_key: str, fact_value: str, share_scope: str = "private", confidence: float = 0.95, source: str = "user", source_message_id: Optional[int] = None) -> bool:
         """Merge a new preference into the existing fact instead of replacing it."""
         if self.pool is None or not fact_key or not fact_value: return False
         try:
@@ -741,7 +1050,7 @@ class UserProfileDB:
             existing = await self.get_user_facts(guild_id, user_id, limit=50)
             old_value = next((f.get("fact_value") for f in existing if f.get("fact_key") == key), None)
             merged = merge_fact_values(old_value, fact_value)
-            return await self.save_user_fact(guild_id, user_id, key, merged, confidence, source, share_scope)
+            return await self.save_user_fact(guild_id, user_id, key, merged, confidence, source, share_scope, source_message_id=source_message_id)
         except Exception as e:
             logger.error(f"upsert_preference_fact error: {type(e).__name__}")
             return False

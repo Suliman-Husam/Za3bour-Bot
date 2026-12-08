@@ -20,6 +20,7 @@ import random
 import time
 import re
 import json
+import hashlib
 import unicodedata
 import math
 import asyncpg
@@ -39,6 +40,8 @@ from memory_core import (
     SaveIntent, detect_save_request, extract_explicit_preferences,
     extract_mentioned_user_id, extract_question_name, looks_like_secret,
     merge_fact_values, normalize_fact_key, normalize_fact_text,
+    detect_correction_request, looks_like_new_value, remove_fact_items,
+    score_fact_match, USER_AUTHORED_SOURCES, episode_salience, wants_episode_saved,
 )
 from activity_core import (
     display_mood, display_mood_description, display_mood_emoji, display_activity,
@@ -51,6 +54,10 @@ from activity_core import (
 from web_core import (
     needs_web_search, extract_grounding_sources, format_sources,
     site_name_from_url, search_failure_notice, deep_search_report_sections,
+)
+from context_core import (
+    ContextCompiler, ContextBudget, ContextCache, ContextSection,
+    estimate_tokens, estimate_messages_tokens, trim_messages_to_budget,
 )
 
 import discord
@@ -163,6 +170,20 @@ LIFECYCLE_TICK_SECONDS = int(os.getenv("LIFECYCLE_TICK_SECONDS", "30"))
 
 # RAG Settings
 RAG_SUMMARY_THRESHOLD = int(os.getenv("RAG_SUMMARY_THRESHOLD", "10"))
+
+# Context engineering
+CONTEXT_CACHE_TTL_SECONDS = max(1.0, float(os.getenv("CONTEXT_CACHE_TTL_SECONDS", "15")))
+CONTEXT_SAFETY_MARGIN_TOKENS = max(0, int(os.getenv("CONTEXT_SAFETY_MARGIN_TOKENS", "512")))
+CONTEXT_RESERVED_OUTPUT_TOKENS = max(256, int(os.getenv("CONTEXT_RESERVED_OUTPUT_TOKENS", "3000")))
+
+# Episodic memory (important events only, summarized and viewer-scoped)
+EPISODIC_MEMORY_ENABLED = os.getenv("EPISODIC_MEMORY_ENABLED", "true").lower() in ("1", "true", "yes")
+EPISODIC_BUFFER_SIZE = max(4, int(os.getenv("EPISODIC_BUFFER_SIZE", "12")))
+EPISODIC_MIN_MESSAGES = max(2, int(os.getenv("EPISODIC_MIN_MESSAGES", "4")))
+EPISODIC_MIN_SALIENCE = float(os.getenv("EPISODIC_MIN_SALIENCE", "0.55"))
+EPISODIC_MIN_INTERVAL_SECONDS = max(30, int(os.getenv("EPISODIC_MIN_INTERVAL_SECONDS", "600")))
+EPISODIC_RETRIEVAL_LIMIT = max(1, int(os.getenv("EPISODIC_RETRIEVAL_LIMIT", "3")))
+EPISODIC_MAX_DISTANCE = float(os.getenv("EPISODIC_MAX_DISTANCE", "0.60"))
 
 # Proactive Settings
 PROACTIVE_INTERVAL_HOURS = int(os.getenv("PROACTIVE_INTERVAL_HOURS", "2"))
@@ -2690,6 +2711,21 @@ class BaseAIClient:
             logger.error(f"{prefix} Invalid request payload: {e}")
             return AIResponse("", "error")
 
+        # Preflight context budget from the real model profile: trim the
+        # oldest history instead of waiting for a provider 400.
+        context_window = int(getattr(self.adapter.capabilities, "context_window", 32768) or 32768)
+        output_reserve = int(payload.get("max_completion_tokens", 3000) or 3000)
+        prompt_budget = max(512, context_window - output_reserve - 256)
+        prompt_tokens = estimate_messages_tokens(payload.get("messages") or [])
+        if prompt_tokens > prompt_budget:
+            before_count = len(payload.get("messages") or [])
+            payload["messages"] = trim_messages_to_budget(payload.get("messages") or [], prompt_budget)
+            logger.warning(
+                f"{prefix} Context preflight trim (messages={before_count}->{len(payload['messages'])}, "
+                f"tokens~{prompt_tokens}->{estimate_messages_tokens(payload['messages'])}, "
+                f"budget={prompt_budget}, model={self.model})"
+            )
+
         attempts = self._max_retries + 1
         trimmed = False
         corrected = False
@@ -2697,7 +2733,9 @@ class BaseAIClient:
         for attempt in range(1, attempts + 1):
             started = time.monotonic()
             logger.info(
-                f"{prefix} Request started (model={self.model}, label={label}, attempt={attempt})"
+                f"{prefix} Request started (model={self.model}, label={label}, attempt={attempt}, "
+                f"context_tokens~{estimate_messages_tokens(payload.get('messages') or [])}, "
+                f"max_output={payload.get('max_completion_tokens')})"
             )
             try:
                 response = await self._client.chat.completions.create(**payload)
@@ -2871,8 +2909,10 @@ class BaseAIClient:
 
     async def extract_facts(self, user_message: str, bot_reply: str) -> List[Dict[str, Any]]:
         prompt = (
-            f"رسالة المستخدم:\n{user_message}\n\nرد البوت:\n{bot_reply}\n\n"
-            "استخرج الحقائق الشخصية عن المستخدم فقط."
+            f"رسالة المستخدم:\n{user_message}\n\n"
+            f"رد البوت (للفهم فقط، ولا يعتبر مصدرًا لأي حقيقة):\n{bot_reply}\n\n"
+            "استخرج الحقائق الشخصية التي صرّح بها المستخدم عن نفسه في رسالته فقط. "
+            "لا تستخرج شيئًا من كلام البوت، ولا تخمّن، ولا تعتبر النكتة حقيقة."
         )
         messages = [
             {"role": "system", "content": self.FACT_EXTRACTION_SYSTEM},
@@ -3099,7 +3139,9 @@ class CloudflareClient(BaseAIClient):
         for attempt in range(1, attempts + 1):
             started = time.monotonic()
             logger.info(
-                f"{prefix} Native request started (model={self.model}, label={label}, attempt={attempt})"
+                f"{prefix} Native request started (model={self.model}, label={label}, attempt={attempt}, "
+                f"context_tokens~{estimate_messages_tokens(native_messages)}, "
+                f"max_output={base_payload.get('max_tokens')})"
             )
             try:
                 timeout = aiohttp.ClientTimeout(total=self._request_timeout)
@@ -3250,12 +3292,170 @@ class RAGManager:
         try:
             embedding = await self.bot.ai_client.get_embedding(query)
             if not embedding: return ""
+            return await self.retrieve_context_with_embedding(guild_id, user_id, embedding)
+        except Exception: return ""
+
+    async def retrieve_context_with_embedding(self, guild_id: int, user_id: int, embedding: List[float]) -> str:
+        """Reuse an embedding already computed for this request (no extra AI call)."""
+        if not self.bot.db or not embedding: return ""
+        try:
             results = await self.bot.db.search_similar_summaries(guild_id, user_id, embedding, limit=3)
             if not results: return ""
             context = "\n[ذكريات من محادثات سابقة]\n"
             for r in results: context += f"- {r['summary_text']}\n"
             return context
         except Exception: return ""
+
+# ============================================================
+# 12.2 EpisodicMemoryLedger (important events, not every message)
+# ============================================================
+class EpisodicMemoryLedger:
+    """Remembers important events and retrieves them by meaning.
+
+    Messages are buffered per channel. Only a bounded, salient window is
+    summarized once and stored with participants, source message ids and a
+    visibility scope. Retrieval is semantic and always scoped to the viewer,
+    so one member's episodes never appear in another member's context.
+    """
+
+    SUMMARY_SYSTEM = (
+        "أنت تلخّص مواقف حدثت في سيرفر Discord لمذكرات زعبور. "
+        "اكتب بالعربية بلهجة سورية محايدة، 2-4 جمل، بدون أسماء مستعارة أو معرفات. "
+        "اذكر عدد المشاركين، ماذا حدث، والنتيجة. لا تخترع مشاعر أو نوايا غير موجودة. "
+        "لا تذكر معلومات شخصية حساسة (كلمات مرور، توكنات، عناوين، أرقام هواتف)."
+    )
+
+    def __init__(self, bot):
+        self.bot = bot
+        self._buffers: Dict[str, List[dict]] = {}
+        self._last_recorded: Dict[str, float] = {}
+        self._locks: Dict[str, asyncio.Lock] = {}
+
+    def note(self, guild_id: int, channel_id: int, user_id: int, message_id: Optional[int], text: str) -> Optional[str]:
+        if not EPISODIC_MEMORY_ENABLED or not text:
+            return None
+        key = f"{guild_id}:{channel_id}"
+        buffer = self._buffers.setdefault(key, [])
+        buffer.append({
+            "user_id": int(user_id), "message_id": message_id,
+            "text": text[:500], "at": time.time(),
+        })
+        if len(buffer) > EPISODIC_BUFFER_SIZE:
+            del buffer[: len(buffer) - EPISODIC_BUFFER_SIZE]
+        return key
+
+    def should_record(self, key: str) -> bool:
+        buffer = self._buffers.get(key) or []
+        if len(buffer) < EPISODIC_MIN_MESSAGES:
+            return False
+        if time.time() - self._last_recorded.get(key, 0.0) < EPISODIC_MIN_INTERVAL_SECONDS:
+            return False
+        participants = {entry["user_id"] for entry in buffer}
+        explicit = any(wants_episode_saved(entry["text"]) for entry in buffer)
+        salience = episode_salience([entry["text"] for entry in buffer], len(participants))
+        if len(participants) < 2 and not explicit:
+            # A solo conversation must be clearly more memorable.
+            if salience < min(1.0, EPISODIC_MIN_SALIENCE + 0.15):
+                return False
+        return salience >= EPISODIC_MIN_SALIENCE
+
+    async def maybe_record(self, key: str, guild_id: int, channel_id: int) -> Optional[int]:
+        if not key or not self.should_record(key):
+            return None
+        lock = self._locks.setdefault(key, asyncio.Lock())
+        if lock.locked():
+            return None
+        async with lock:
+            if not self.should_record(key):
+                return None
+            buffer = self._buffers.pop(key, [])
+            self._last_recorded[key] = time.time()
+            try:
+                return await self._summarize_and_store(guild_id, channel_id, buffer)
+            except Exception as e:
+                logger.error(f"[EPISODIC] record failed: {type(e).__name__}")
+                return None
+
+    async def _summarize_and_store(self, guild_id: int, channel_id: int, buffer: List[dict]) -> Optional[int]:
+        if not buffer or not self.bot.db:
+            return None
+        participants = sorted({entry["user_id"] for entry in buffer})
+        transcript = "\n".join(f"- {entry['text']}" for entry in buffer)[:4000]
+        summary = await self.bot.ai_client.ask(
+            system_prompt=self.SUMMARY_SYSTEM,
+            conversation_history=[],
+            user_message=f"محادثة مختصرة:\n{transcript}",
+            max_tokens=180, use_grounding=False,
+        )
+        if not summary:
+            return None
+        embedding = await self.bot.ai_client.get_embedding(summary)
+        related = await self._related_fact_keys(guild_id, participants, summary)
+        importance = episode_salience([entry["text"] for entry in buffer], len(participants))
+        message_ids = [entry["message_id"] for entry in buffer if entry.get("message_id")]
+        content_hash = hashlib.sha1(
+            ("|".join(str(x) for x in message_ids) + summary[:200]).encode("utf-8")
+        ).hexdigest()
+        episode_id = await self.bot.db.save_memory_episode(
+            guild_id, buffer[0]["user_id"], summary, embedding=embedding,
+            participants=participants, channel_id=channel_id,
+            source_message_ids=message_ids, importance=importance,
+            confidence=0.7, visibility_scope="participants",
+            related_fact_keys=related, content_hash=content_hash,
+        )
+        if episode_id:
+            logger.info(
+                f"[EPISODIC] saved episode id={episode_id} participants={len(participants)} "
+                f"messages={len(buffer)} importance={importance:.2f}"
+            )
+        return episode_id
+
+    async def _related_fact_keys(self, guild_id: int, participants: List[int], summary: str) -> List[str]:
+        if not self.bot.db:
+            return []
+        summary_norm = normalize_fact_text(summary)
+        keys: List[str] = []
+        for user_id in participants[:5]:
+            try:
+                facts = await self.bot.db.get_user_facts(guild_id, user_id, limit=20)
+            except Exception:
+                continue
+            for fact in facts:
+                # Only public facts may be linked from a shared episode.
+                if fact.get("share_scope") not in ("public",):
+                    continue
+                tokens = [
+                    token for token in normalize_fact_text(fact.get("fact_value", "")).split()
+                    if len(token) >= 4
+                ]
+                if any(token in summary_norm for token in tokens):
+                    keys.append(f"{fact.get('fact_key')}@{user_id}")
+        return list(dict.fromkeys(keys))[:20]
+
+    async def retrieve_context(
+        self, guild_id: int, viewer_id: int, query_embedding: List[float],
+        limit: Optional[int] = None,
+    ) -> str:
+        if not EPISODIC_MEMORY_ENABLED or not self.bot.db or not query_embedding:
+            return ""
+        try:
+            episodes = await self.bot.db.search_memory_episodes(
+                guild_id, viewer_id, query_embedding,
+                limit=limit or EPISODIC_RETRIEVAL_LIMIT,
+                max_distance=EPISODIC_MAX_DISTANCE,
+            )
+        except Exception:
+            return ""
+        if not episodes:
+            return ""
+        lines = ["\n[مواقف سابقة من ذاكرتي]"]
+        for episode in episodes:
+            stamp = episode.get("event_timestamp")
+            date_text = stamp.strftime("%Y-%m-%d") if hasattr(stamp, "strftime") else str(stamp)[:10]
+            lines.append(f"- ({date_text}) {episode.get('summary', '')}")
+        await self.bot.db.touch_memory_episodes([e["id"] for e in episodes if e.get("id")])
+        return "\n".join(lines)
+
 
 # ============================================================
 # 13. AntiNukeSystem
@@ -4010,9 +4210,14 @@ class ZaboorBot(commands.Bot):
 
         self.db = None
         self.rag_manager = RAGManager(self)
+        self.episodic_ledger = EpisodicMemoryLedger(self)
+        self.context_cache = ContextCache(ttl_seconds=CONTEXT_CACHE_TTL_SECONDS)
         self.lifestyle_manager = LifestyleManager(self)
         self.proactive_manager = ProactiveManager(self)
         self._diary_task: Optional[asyncio.Task] = None
+        self._diary_running = False
+        self._diary_posted_slots: set = set()
+        self._diary_slot_lock = asyncio.Lock()
         
         self.conversation_queues: Dict[str, asyncio.Queue] = {}; self.conversation_tasks: Dict[str, asyncio.Task] = {}
         self.shutdown_event = asyncio.Event(); self.idle_timeout = ZABBOUR_IDLE_TIMEOUT
@@ -4138,7 +4343,8 @@ class ZaboorBot(commands.Bot):
             for key, value in prefs:
                 ok = await self.db.upsert_preference_fact(
                     guild_id, author_id, key, value, intent.share_scope,
-                    confidence=0.95, source="user_explicit"
+                    confidence=0.95, source="user_explicit",
+                    source_message_id=message.id,
                 )
                 saved = saved or bool(ok)
             if not prefs:
@@ -4147,7 +4353,8 @@ class ZaboorBot(commands.Bot):
                     saved = bool(await self.db.save_user_fact(
                         guild_id, author_id, "personal_note", statement,
                         confidence=0.9, source="user_explicit",
-                        share_scope=intent.share_scope
+                        share_scope=intent.share_scope,
+                        source_message_id=message.id,
                     ))
         else:
             # JSON fallback keeps the feature alive when PostgreSQL is down.
@@ -4166,6 +4373,129 @@ class ZaboorBot(commands.Bot):
             await self._save_user_profile(guild_id, author_id, profile)
             saved = True
         return (True, saved, intent.share_scope)
+
+    async def _apply_member_correction(self, guild_id: int, message: discord.Message) -> dict:
+        """Apply a natural-language correction to the author's own facts.
+
+        A member can never edit another member's memory unless they are an
+        administrator and the target is explicit. Returns:
+        {"handled": bool, "saved": bool, "context": str}.
+        """
+        text = message.content or ""
+        intent = detect_correction_request(text)
+        if not intent.is_correction:
+            return {"handled": False, "saved": False, "context": ""}
+        if not self.db or self.db.pool is None:
+            return {"handled": False, "saved": False, "context": ""}
+
+        author = message.author
+        target_id = author.id
+        mentioned = extract_mentioned_user_id(text, exclude_ids=[author.id])
+        if mentioned:
+            is_admin = bool(
+                getattr(getattr(author, "guild_permissions", None), "administrator", False)
+            )
+            if not is_admin:
+                return {
+                    "handled": True, "saved": False,
+                    "context": (
+                        "[CORRECTION RESULT]\n"
+                        "The member tried to correct someone else's memory. It was REFUSED. "
+                        "Politely say you can only fix what they told you about themselves."
+                    ),
+                }
+            target_id = mentioned
+
+        try:
+            facts = await self.db.get_user_facts(guild_id, target_id, limit=100)
+        except Exception as e:
+            logger.error(f"[MEMORY] correction lookup failed: {type(e).__name__}")
+            return {"handled": False, "saved": False, "context": ""}
+        if not facts:
+            return {"handled": False, "saved": False, "context": ""}
+
+        scored = sorted(
+            (
+                (score_fact_match(text, f.get("fact_key", ""), f.get("fact_value", "")), f)
+                for f in facts
+            ),
+            key=lambda pair: pair[0], reverse=True,
+        )
+        best_score, best = scored[0]
+        if best_score < 0.45:
+            # Not clearly about a stored fact: let the model answer naturally.
+            return {"handled": False, "saved": False, "context": ""}
+
+        key = best.get("fact_key", "")
+        old_value = best.get("fact_value", "") or ""
+        status = "active"
+        new_value = old_value
+        if intent.kind == "retract":
+            status = "retracted"
+        else:
+            removal_markers = ("لم أعد", "ما عاد", "توقفت", "بطلت")
+            if any(marker in text for marker in removal_markers):
+                remaining = remove_fact_items(old_value, [text])
+                if remaining != old_value:
+                    new_value = remaining
+                    if not new_value:
+                        status = "retracted"
+            elif (
+                looks_like_new_value(intent.hint)
+                and normalize_fact_text(intent.hint) != normalize_fact_text(old_value)
+            ):
+                new_value = intent.hint[:300]
+            else:
+                status = "disputed"
+
+        try:
+            if status == "retracted":
+                saved = await self.db.update_user_fact_status(
+                    guild_id, target_id, key, "retracted",
+                    reason="user_correction", source_message_id=message.id,
+                )
+            elif status == "disputed" and normalize_fact_text(new_value) == normalize_fact_text(old_value):
+                saved = await self.db.update_user_fact_status(
+                    guild_id, target_id, key, "disputed",
+                    reason="user_correction_needs_value", source_message_id=message.id,
+                )
+            else:
+                saved = await self.db.save_user_fact(
+                    guild_id, target_id, key, new_value, confidence=1.0,
+                    source="user_correction", share_scope=best.get("share_scope", "private"),
+                    category=best.get("category", "general"),
+                    importance=max(0.7, float(best.get("importance", 0.5) or 0.5)),
+                    source_message_id=message.id, status="active", reason="user_correction",
+                )
+        except Exception as e:
+            logger.error(f"[MEMORY] correction write failed: {type(e).__name__}")
+            saved = False
+
+        self.context_cache.invalidate(("facts_block", guild_id))
+        self.context_cache.invalidate(("server_context", guild_id))
+
+        if saved:
+            if status == "retracted":
+                outcome = f"تم إلغاء المعلومة القديمة عن {key}. لا تعرضها كحقيقة حالية."
+            elif status == "disputed":
+                outcome = (
+                    f"المعلومة عن {key} أصبحت غير مؤكدة. اسأل العضو بلطف عن القيمة الصحيحة، "
+                    "ولا تخترعها."
+                )
+            else:
+                outcome = (
+                    f"تم تحديث {key} إلى القيمة الجديدة. استخدم الجديدة فقط، والقديمة تبقى أرشيفًا."
+                )
+            context = (
+                f"[CORRECTION RESULT]\n{outcome}\n"
+                "أكّد للعضو بجملة قصيرة باللهجة السورية."
+            )
+        else:
+            context = (
+                "[CORRECTION RESULT]\n"
+                "فشل حفظ التصحيح. لا تدّعِ أنه نجح؛ اعتذر باختصار واطلب المحاولة لاحقًا."
+            )
+        return {"handled": True, "saved": bool(saved), "context": context}
 
     async def _resolve_fact_target(self, guild_id: int, text: str, asker_id: int, bot_id: int = None) -> Optional[int]:
         """Resolve the person a question is about — never default to the asker."""
@@ -4189,7 +4519,9 @@ class ZaboorBot(commands.Bot):
         if not facts:
             return ""
         return "\n".join(
-            f"- {f['fact_key']}: {f['fact_value']} (ثقة {float(f.get('confidence', 0.8)):.2f})"
+            f"- {f['fact_key']}: {f['fact_value']}"
+            + (" (غير مؤكد - لا تقدّمها كحقيقة)" if f.get("status") == "disputed" else "")
+            + f" (ثقة {float(f.get('confidence', 0.8)):.2f})"
             for f in facts
         )
 
@@ -4738,11 +5070,17 @@ class ZaboorBot(commands.Bot):
         memory_wanted = False
         memory_saved = False
         memory_scope = "private"
+        correction = {"handled": False, "saved": False, "context": ""}
         if guild_id and message.content:
             try:
-                memory_wanted, memory_saved, memory_scope = await self._remember_explicit_information(guild_id, message)
+                correction = await self._apply_member_correction(guild_id, message)
             except Exception as e:
-                logger.error(f"[MEMORY] explicit save failed: {type(e).__name__}")
+                logger.error(f"[MEMORY] correction failed: {type(e).__name__}")
+            if not correction.get("handled"):
+                try:
+                    memory_wanted, memory_saved, memory_scope = await self._remember_explicit_information(guild_id, message)
+                except Exception as e:
+                    logger.error(f"[MEMORY] explicit save failed: {type(e).__name__}")
         
         if guild_id:
             await self._update_user_profile_with_interaction(guild_id, user_id_conv, user_message, message.author)
@@ -4754,14 +5092,58 @@ class ZaboorBot(commands.Bot):
         
         mood_label = self.mood_manager.get_mood_label(); mood_instruction = self.mood_manager.get_mood_instruction()
         history = self.memory.get_history(guild_id, channel_id, user_id_conv); additional_context = self.memory.get_context(guild_id, channel_id, user_id_conv)
-        
+
+        retrieval_started = time.monotonic()
+        cache_hits_before = self.context_cache.hits
+        episodes_found = 0
+        sections: List[ContextSection] = []
+
         server_context = ""
-        if guild_id: server_context = await self._get_server_context(guild_id, user_message, additional_context, user_id_conv)
-        
+        if guild_id:
+            server_key = ("server_context", guild_id, user_id_conv, mood_label, hash(user_message))
+            cached_server = self.context_cache.get(server_key)
+            if cached_server is None:
+                server_context = await self._get_server_context(guild_id, user_message, additional_context, user_id_conv)
+                self.context_cache.set(server_key, server_context)
+            else:
+                server_context = cached_server
+            if server_context:
+                sections.append(ContextSection(
+                    "server_context", server_context, kind="server", priority=70,
+                    relevance=0.8, reliability=0.9, importance=0.7,
+                    scope="server_public", source="channel_knowledge",
+                ))
+
         if guild_id and self.db:
-            rag_context = await self.rag_manager.retrieve_context(guild_id, user_id_conv, user_message)
-            if rag_context: server_context += rag_context
-        
+            embedding_key = ("embedding", guild_id, user_id_conv, hash(user_message))
+            query_embedding = self.context_cache.get(embedding_key)
+            if query_embedding is None:
+                query_embedding = await self.ai_client.get_embedding(user_message)
+                if query_embedding:
+                    self.context_cache.set(embedding_key, query_embedding)
+            if query_embedding:
+                rag_context = await self.rag_manager.retrieve_context_with_embedding(
+                    guild_id, user_id_conv, query_embedding
+                )
+                if rag_context:
+                    sections.append(ContextSection(
+                        "rag_summaries", rag_context, kind="rag", priority=55,
+                        relevance=0.75, recency=0.6, reliability=0.6, importance=0.6,
+                        scope="private", source="conversation_summaries",
+                    ))
+                episodes_context = await self.episodic_ledger.retrieve_context(
+                    guild_id, user_id_conv, query_embedding
+                )
+                episodes_found = len(
+                    [line for line in episodes_context.splitlines() if line.startswith("- ")]
+                )
+                if episodes_context:
+                    sections.append(ContextSection(
+                        "episodes", episodes_context, kind="episodes", priority=65,
+                        relevance=0.85, recency=0.5, reliability=0.6, importance=0.8,
+                        scope="participants", source="memory_episodes",
+                    ))
+
         facts_block = ""
         intent = self.channel_knowledge.detect_intent(user_message) if user_message else "UNKNOWN"
         if guild_id:
@@ -4772,30 +5154,90 @@ class ZaboorBot(commands.Bot):
                 bot_id = self.user.id if self.user else None
                 target_user_id = await self._resolve_fact_target(guild_id, user_message, user_id_conv, bot_id)
             if target_user_id and self.db:
-                try:
-                    facts_block = await self._facts_block_for(guild_id, target_user_id, user_id_conv)
-                except Exception as e:
-                    logger.error(f"[MEMORY] fact retrieval failed: {type(e).__name__}")
-        
+                facts_key = ("facts_block", guild_id, target_user_id, user_id_conv)
+                cached_facts = self.context_cache.get(facts_key)
+                if cached_facts is None:
+                    try:
+                        facts_block = await self._facts_block_for(guild_id, target_user_id, user_id_conv)
+                    except Exception as e:
+                        logger.error(f"[MEMORY] fact retrieval failed: {type(e).__name__}")
+                    self.context_cache.set(facts_key, facts_block)
+                else:
+                    facts_block = cached_facts
+                if facts_block:
+                    sections.append(ContextSection(
+                        "facts_block", facts_block, kind="facts", priority=85,
+                        relevance=0.9, reliability=0.85, importance=0.9,
+                        scope="private" if target_user_id == user_id_conv else "on_ask",
+                        source="user_facts",
+                    ))
+
         if memory_wanted:
             if memory_saved:
-                server_context += (
-                    "\n[MEMORY SAVE RESULT]\n"
+                save_result = (
+                    "[MEMORY SAVE RESULT]\n"
                     "The member explicitly asked you to remember this and it was stored successfully "
-                    f"with sharing scope '{memory_scope}'. You may confirm briefly in Shami; never claim more than was stored.\n"
+                    f"with sharing scope '{memory_scope}'. You may confirm briefly in Shami; never claim more than was stored."
                 )
             else:
-                server_context += (
-                    "\n[MEMORY SAVE RESULT]\n"
+                save_result = (
+                    "[MEMORY SAVE RESULT]\n"
                     "The member asked you to remember this but storage FAILED. "
-                    "Do NOT claim it was saved; apologize naturally in Shami and ask them to try again later.\n"
+                    "Do NOT claim it was saved; apologize naturally in Shami and ask them to try again later."
                 )
-        
+            sections.append(ContextSection(
+                "memory_save_result", save_result, kind="state", priority=90,
+                relevance=1.0, reliability=1.0, importance=1.0, scope="private",
+                source="memory_writer",
+            ))
+
+        if correction.get("handled") and correction.get("context"):
+            sections.append(ContextSection(
+                "correction_result", correction["context"], kind="state", priority=95,
+                relevance=1.0, reliability=1.0, importance=1.0, scope="private",
+                source="correction_protocol",
+            ))
+
         user_profile = await self._get_user_profile(guild_id, user_id_conv) if guild_id else None
         if user_profile and PERSONALITY_SETTINGS["memory_enabled"]:
             user_summary = await self._get_user_summary_async(guild_id, user_id_conv)
-            server_context += f"\n[USER PROFILE FOR CURRENT USER]\n{user_summary}\n"
-            if user_profile.get("games"): server_context += f"الألعاب المفضلة: {', '.join(user_profile['games'][:5])}\n"
+            profile_text = f"[USER PROFILE FOR CURRENT USER]\n{user_summary}\n"
+            if user_profile.get("games"): profile_text += f"الألعاب المفضلة: {', '.join(user_profile['games'][:5])}\n"
+            sections.append(ContextSection(
+                "user_profile", profile_text, kind="profile", priority=60,
+                relevance=0.6, reliability=0.7, importance=0.6,
+                scope="private", source="user_profiles",
+            ))
+
+        # Budget from the real model profile, minus the static identity/rules
+        # prompt that is always sent outside this dynamic block.
+        static_prompt_tokens = (
+            estimate_tokens(self.rules_content) + estimate_tokens(self.personality_content) + 1200
+        )
+        caps = getattr(self.ai_client.adapter, "capabilities", None)
+        context_window = int(getattr(caps, "context_window", 32768) or 32768)
+        compiler = ContextCompiler(
+            budget=ContextBudget(
+                context_window=context_window, reserved_output=CONTEXT_RESERVED_OUTPUT_TOKENS,
+                safety_margin=CONTEXT_SAFETY_MARGIN_TOKENS,
+                fixed_tokens=static_prompt_tokens,
+            ),
+            model=self.ai_client.model,
+        )
+        for section in sections:
+            compiler.add(section)
+        compiled = compiler.compile()
+        compiled.metrics.retrieval_time_ms = (time.monotonic() - retrieval_started) * 1000
+        compiled.metrics.cache_hits = self.context_cache.hits - cache_hits_before
+        compiled.metrics.history_tokens = estimate_messages_tokens(history or [])
+        compiled.metrics.facts_retrieved = len(
+            [line for line in (facts_block or "").splitlines() if line.strip().startswith("- ")]
+        )
+        compiled.metrics.episodes_retrieved = episodes_found
+        server_context = compiled.text
+        logger.info(
+            compiled.metrics.log_line("[CONTEXT]") + f" guild={guild_id or 0} user={user_id_conv}"
+        )
         
         self.memory.add_message(guild_id, channel_id, user_id_conv, "user", user_message, user_display_name)
         detected_language = self._detect_message_language(user_message)
@@ -4829,20 +5271,49 @@ class ZaboorBot(commands.Bot):
         
         if guild_id and self.db and PERSONALITY_SETTINGS["memory_enabled"]:
             await self.rag_manager.process_message(guild_id, user_id_conv, channel_id, user_message)
-            asyncio.create_task(self._extract_and_store_facts(guild_id, user_id_conv, user_message, response))
+            if not correction.get("handled"):
+                asyncio.create_task(
+                    self._extract_and_store_facts(
+                        guild_id, user_id_conv, user_message, response,
+                        source_message_id=message.id,
+                    )
+                )
+        if guild_id and EPISODIC_MEMORY_ENABLED:
+            episode_key = self.episodic_ledger.note(
+                guild_id, channel_id, user_id_conv, message.id, user_message
+            )
+            if episode_key:
+                asyncio.create_task(
+                    self.episodic_ledger.maybe_record(episode_key, guild_id, channel_id)
+                )
         
         async with self._processed_ids_lock:
             if len(self._processed_message_ids) > self._max_processed_ids: self._processed_message_ids.clear()
             self._processed_message_ids.add(message.id)
         logger.info(f"[AI] Done (ai_ok={ai_succeeded}) for {message.id}")
 
-    async def _extract_and_store_facts(self, guild_id: int, user_id: int, user_message: str, bot_reply: str):
+    async def _extract_and_store_facts(self, guild_id: int, user_id: int, user_message: str, bot_reply: str, source_message_id: Optional[int] = None):
         try:
             facts = await self.ai_client.extract_facts(user_message, bot_reply)
             if not facts: return
+            existing = {}
+            if self.db:
+                try:
+                    existing = {f["fact_key"]: f for f in await self.db.get_user_facts(guild_id, user_id, limit=100)}
+                except Exception:
+                    existing = {}
             for f in facts:
                 if self._sanitize_memory_fact(f["value"]) is None: continue
-                await self.db.save_user_fact(guild_id, user_id, fact_key=f["key"], fact_value=f["value"], confidence=f["confidence"], source="ai")
+                old = existing.get(f["key"])
+                if old and old.get("source") in USER_AUTHORED_SOURCES and old.get("fact_value") != f["value"]:
+                    logger.info(f"[MEMORY] AI fact '{f['key']}' skipped: member-authored value exists")
+                    continue
+                await self.db.save_user_fact(
+                    guild_id, user_id, fact_key=f["key"], fact_value=f["value"],
+                    confidence=f["confidence"], source="ai",
+                    source_message_id=source_message_id,
+                )
+                self.context_cache.invalidate(("facts_block", guild_id))
         except Exception as e: logger.error(f"fact extraction task error: {type(e).__name__}")
 
     @staticmethod
@@ -5146,35 +5617,126 @@ class ZaboorBot(commands.Bot):
 
     async def _diary_loop(self):
         await asyncio.sleep(30)
-        while not self.shutdown_event.is_set():
-            try:
+        if self._diary_running:
+            logger.warning("[DIARY] loop already running; duplicate task ignored")
+            return
+        self._diary_running = True
+        try:
+            while not self.shutdown_event.is_set():
+                # One 12h slot key: a restart inside the same slot never reposts.
+                slot_key = str(int(time.time() // (12 * 3600)))
                 for guild_id_str, guild_config in self.config.get("guilds", {}).items():
-                    diary_channel_id = guild_config.get("diary_channel_id")
-                    if not diary_channel_id: continue
-                    channel = self.get_channel(diary_channel_id)
-                    if not channel: continue
-                    
-                    mood = self.mood_manager.get_mood_label(); game = self.mood_manager.current_game; movie = self.mood_manager.current_movie
-                    recent_facts = []
-                    if self.db:
-                        try:
-                            async with self.db.pool.acquire() as conn:
-                                rows = await conn.fetch("SELECT user_id, fact_value FROM user_facts WHERE guild_id=$1 ORDER BY RANDOM() LIMIT 3", int(guild_id_str))
-                                recent_facts = [f"عضو: {r['fact_value']}" for r in rows]
-                        except Exception: pass
-                    
-                    prompt = f"أنت زعبور، بوت سوري جيمر. اكتب تدوينة في مذكراتك الشخصية تحكي فيها عن يومك.\nمزاجك الحالي: {mood}\n"
-                    if game: prompt += f"اللعبة التي تلعبها: {game}\n"
-                    if movie: prompt += f"الفيلم الذي تشاهده: {movie}\n"
-                    if recent_facts: prompt += "بعض الأشياء التي عرفتها عن الأعضاء مؤخراً:\n" + "\n".join(recent_facts) + "\n"
-                    prompt += "اكتب التدوينة بلهجة سورية طبيعية، كأنك تكتب لجمهورك. اجعلها قصيرة (3-4 أسطر)، مضحكة، وتحتوي على إيموجي. لا تذكر أنك ذكاء اصطناعي."
-                    
-                    response = await self.ai_client.ask(system_prompt="أنت زعبور، تكتب مذكراتك اليومية بلهجة سورية.", conversation_history=[], user_message=prompt, max_tokens=300)
-                    if response:
-                        embed = discord.Embed(title="📝 مذكرات زعبور اليومية", description=response, color=discord.Color.dark_teal(), timestamp=datetime.now(timezone.utc))
-                        embed.set_footer(text="يوميات زعبور | كل 12 ساعة"); await channel.send(embed=embed)
-            except Exception as e: logger.error(f"[DIARY] loop error: {e}")
-            await asyncio.sleep(12 * 3600)
+                    try:
+                        await self._write_diary_for_guild(guild_id_str, guild_config, slot_key)
+                    except Exception as e:
+                        logger.error(f"[DIARY] guild error: {type(e).__name__}")
+                await asyncio.sleep(12 * 3600)
+        finally:
+            self._diary_running = False
+
+    async def _write_diary_for_guild(self, guild_id_str: str, guild_config: dict, slot_key: str) -> bool:
+        """Write one diary entry for one guild without reading member-private data."""
+        diary_channel_id = guild_config.get("diary_channel_id")
+        if not diary_channel_id:
+            return False
+        try:
+            guild_id = int(guild_id_str)
+            diary_channel_id = int(diary_channel_id)
+        except (TypeError, ValueError):
+            logger.warning("[DIARY] invalid guild/channel id; skipping")
+            return False
+
+        # Resolve inside the owning guild: get_channel() can return a channel
+        # from another guild when an id is reused or misconfigured.
+        guild = self.get_guild(guild_id)
+        if guild is None:
+            return False
+        channel = guild.get_channel(diary_channel_id)
+        if channel is None or not hasattr(channel, "send"):
+            return False
+
+        memory_key = (guild_id, slot_key)
+        async with self._diary_slot_lock:
+            if memory_key in self._diary_posted_slots:
+                return False
+            if self.db and self.db.pool is not None:
+                try:
+                    if await self.db.has_diary_post(guild_id, slot_key):
+                        self._diary_posted_slots.add(memory_key)
+                        return False
+                except Exception as e:
+                    logger.error(f"[DIARY] slot check failed: {type(e).__name__}")
+            # Claim the slot before any AI call so concurrent loops cannot both send.
+            self._diary_posted_slots.add(memory_key)
+
+        mood = self.mood_manager.get_mood_label()
+        game = self.mood_manager.current_game
+        movie = self.mood_manager.current_movie
+        public_notes = []
+        if self.db and self.db.pool is not None:
+            try:
+                async with self.db.pool.acquire() as conn:
+                    # Only facts an owner explicitly made public, from THIS
+                    # guild. Private and on-ask facts never reach a diary.
+                    rows = await conn.fetch(
+                        "SELECT fact_value FROM user_facts "
+                        "WHERE guild_id=$1 AND share_scope='public' AND status='active' "
+                        "ORDER BY RANDOM() LIMIT 3",
+                        guild_id,
+                    )
+                    for row in rows:
+                        safe = self._sanitize_memory_fact(row["fact_value"])
+                        if safe:
+                            public_notes.append(f"- {safe}")
+            except Exception as e:
+                logger.error(f"[DIARY] public notes read failed: {type(e).__name__}")
+
+        prompt = (
+            "أنت زعبور، بوت سوري جيمر. اكتب تدوينة في مذكراتك الشخصية تحكي فيها عن يومك.\n"
+            f"مزاجك الحالي: {mood}\n"
+        )
+        if game:
+            prompt += f"اللعبة التي تلعبها: {game}\n"
+        if movie:
+            prompt += f"الفيلم الذي تشاهده: {movie}\n"
+        if public_notes:
+            prompt += (
+                "معلومات عامة سمح أصحابها بنشرها (لا تذكر أسماء أو معرفات):\n"
+                + "\n".join(public_notes) + "\n"
+            )
+        prompt += (
+            "اكتب التدوينة بلهجة سورية طبيعية، كأنك تكتب لجمهورك. اجعلها قصيرة (3-4 أسطر)، "
+            "مضحكة، وتحتوي على إيموجي. لا تذكر أنك ذكاء اصطناعي. "
+            "ممنوع تذكر اسم أي عضو أو ID أو معلومة خاصة أو محادثة خاصة. "
+            "إذا حكيت عن الناس، خلّي الكلام عام جداً."
+        )
+
+        response = await self.ai_client.ask(
+            system_prompt="أنت زعبور، تكتب مذكراتك اليومية بلهجة سورية.",
+            conversation_history=[], user_message=prompt, max_tokens=300,
+        )
+        if not response:
+            self._diary_posted_slots.discard(memory_key)
+            return False
+        embed = discord.Embed(
+            title="📝 مذكرات زعبور اليومية", description=response,
+            color=discord.Color.dark_teal(), timestamp=datetime.now(timezone.utc),
+        )
+        embed.set_footer(text="يوميات زعبور | كل 12 ساعة")
+        try:
+            sent = await channel.send(embed=embed)
+        except Exception:
+            self._diary_posted_slots.discard(memory_key)
+            raise
+        if len(self._diary_posted_slots) > 200:
+            self._diary_posted_slots = set(list(self._diary_posted_slots)[-100:])
+        if self.db and self.db.pool is not None:
+            try:
+                await self.db.record_diary_post(guild_id, slot_key, getattr(sent, "id", None))
+            except Exception as e:
+                logger.error(f"[DIARY] slot record failed: {type(e).__name__}")
+        logger.info(f"[DIARY] posted for guild={guild_id} slot={slot_key}")
+        return True
 
     def _split_message(self, text: str, max_len: int = 2000) -> List[str]:
         if len(text) <= max_len: return [text]
