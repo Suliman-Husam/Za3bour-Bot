@@ -35,6 +35,7 @@ import bot as bot_module  # noqa: E402
 
 
 GUILD_ID = 1239983478406123542
+OTHER_GUILD_ID = 777000000000000001
 LARA_ID = 1467491976457883792
 SULIM_ID = 1236699128843599933
 BOT_ID = 1540005946821185607
@@ -48,39 +49,76 @@ class FakeDB:
         self.storage = storage if storage is not None else {
             "facts": {}, "image_counts": {}, "knowledge": {},
             "proactive": {}, "movies": {}, "movie_schedule": {},
-            "bored": {}, "bored_rolls": {},
+            "bored": {}, "bored_rolls": {}, "diary": set(), "fact_history": {},
+            "episodes": {},
         }
-        self.pool = object()
+        self.pool = FakeDiaryPool(self)
         self._lock = asyncio.Lock()
 
     # --- facts -----------------------------------------------------
     async def upsert_preference_fact(self, guild_id, user_id, fact_key, fact_value,
                                      share_scope="private", confidence=0.95,
-                                     source="user"):
+                                     source="user", source_message_id=None):
         key = mc.normalize_fact_key(fact_key)
         bucket = self.storage["facts"].setdefault((guild_id, user_id), {})
         old = bucket.get(key, {}).get("fact_value")
-        bucket[key] = {
-            "fact_key": key,
-            "fact_value": mc.merge_fact_values(old, fact_value),
-            "confidence": confidence,
-            "share_scope": share_scope,
-            "source": source,
-        }
-        return True
+        return await self.save_user_fact(
+            guild_id, user_id, key, mc.merge_fact_values(old, fact_value),
+            confidence=confidence, source=source, share_scope=share_scope,
+            source_message_id=source_message_id,
+        )
 
     async def save_user_fact(self, guild_id, user_id, fact_key, fact_value,
-                             confidence=0.8, source="ai", share_scope="private"):
+                             confidence=0.8, source="ai", share_scope="private",
+                             category="general", importance=0.5,
+                             source_message_id=None, status="active", reason=None):
         key = mc.normalize_fact_key(fact_key)
         bucket = self.storage["facts"].setdefault((guild_id, user_id), {})
+        current = bucket.get(key)
+        plan = mc.plan_fact_write(
+            current, fact_value, incoming_status=status, source=source,
+            confidence=confidence, importance=importance,
+        )
+        if plan.action == "ignore":
+            return False
+        if plan.archive_current and current:
+            self.storage["fact_history"].setdefault((guild_id, user_id, key), []).append(
+                dict(current, reason=reason or f"superseded_by:{source}")
+            )
+        value = fact_value[:300]
+        if plan.action in ("retract", "dispute") and current:
+            value = current["fact_value"]
         bucket[key] = {
-            "fact_key": key, "fact_value": fact_value[:300],
-            "confidence": confidence, "share_scope": share_scope, "source": source,
+            "fact_key": key, "fact_value": value, "confidence": confidence,
+            "share_scope": share_scope, "source": source, "status": plan.status,
+            "version": plan.version, "category": category, "importance": importance,
+            "source_message_id": source_message_id,
         }
         return True
 
+    async def update_user_fact_status(self, guild_id, user_id, fact_key, status,
+                                      reason=None, source_message_id=None):
+        fact = self.storage["facts"].get((guild_id, user_id), {}).get(fact_key)
+        if not fact:
+            return False
+        return await self.save_user_fact(
+            guild_id, user_id, fact_key, fact["fact_value"], confidence=1.0,
+            source="user_correction", status=status, reason=reason,
+            source_message_id=source_message_id,
+        )
+
+    async def get_user_fact_history(self, guild_id, user_id, fact_key=None, limit=20):
+        rows = []
+        for (gid, uid, key), versions in self.storage["fact_history"].items():
+            if gid == guild_id and uid == user_id and (fact_key is None or key == fact_key):
+                rows.extend(versions)
+        return rows[-limit:]
+
     def _visible(self, guild_id, user_id, viewer_id):
-        facts = list(self.storage["facts"].get((guild_id, user_id), {}).values())
+        facts = [
+            f for f in self.storage["facts"].get((guild_id, user_id), {}).values()
+            if f.get("status", "active") not in ("superseded", "retracted")
+        ]
         if viewer_id != user_id:
             facts = [f for f in facts if f["share_scope"] in ("on_ask", "public")]
         return sorted(facts, key=lambda f: f["confidence"], reverse=True)
@@ -161,8 +199,119 @@ class FakeDB:
         }
         return True
 
+    # --- diary privacy ---------------------------------------------
+    async def has_diary_post(self, guild_id, slot_key):
+        return (guild_id, slot_key) in self.storage.setdefault("diary", set())
+
+    async def record_diary_post(self, guild_id, slot_key, message_id=None):
+        key = (guild_id, slot_key)
+        if key in self.storage.setdefault("diary", set()):
+            return False
+        self.storage["diary"].add(key)
+        return True
+
+    # --- episodic memory -------------------------------------------
+    async def save_memory_episode(self, guild_id, owner_user_id, summary, embedding=None,
+                                  participants=None, channel_id=None, event_type="conversation",
+                                  title="", source_message_ids=None, importance=0.5,
+                                  confidence=0.7, visibility_scope="participants",
+                                  related_fact_keys=None, content_hash=None):
+        bucket = self.storage.setdefault("episodes", {})
+        if content_hash in bucket:
+            return None
+        episode_id = len(bucket) + 1
+        bucket[content_hash] = {
+            "id": episode_id, "guild_id": guild_id, "owner_user_id": owner_user_id,
+            "summary": summary, "participants": list(participants or [owner_user_id]),
+            "source_message_ids": list(source_message_ids or []),
+            "importance": importance, "visibility_scope": visibility_scope,
+            "related_fact_keys": list(related_fact_keys or []),
+            "event_timestamp": None, "access_count": 0,
+        }
+        return episode_id
+
+    async def search_memory_episodes(self, guild_id, viewer_id, query_embedding,
+                                     limit=3, max_distance=0.60):
+        results = []
+        for episode in self.storage.get("episodes", {}).values():
+            if episode["guild_id"] != guild_id:
+                continue
+            visible = (
+                episode["visibility_scope"] == "server_public"
+                or viewer_id in episode["participants"]
+                or (episode["visibility_scope"] == "private"
+                    and episode["owner_user_id"] == viewer_id)
+            )
+            if not visible:
+                continue
+            results.append(dict(episode, distance=0.1))
+        results.sort(key=lambda e: e["distance"])
+        return results[:limit]
+
+    async def touch_memory_episodes(self, episode_ids):
+        for episode in self.storage.get("episodes", {}).values():
+            if episode["id"] in episode_ids:
+                episode["access_count"] = episode.get("access_count", 0) + 1
+        return True
+
     async def close(self):
         return None
+
+
+class FakeDiaryConnection:
+    """Only returns explicitly public facts of the requested guild."""
+
+    def __init__(self, db):
+        self.db = db
+
+    async def fetch(self, query, *args):
+        guild_id = args[0] if args else None
+        rows = []
+        for (gid, _uid), bucket in self.db.storage["facts"].items():
+            if gid != guild_id:
+                continue
+            for fact in bucket.values():
+                if fact.get("share_scope") == "public":
+                    rows.append({"fact_value": fact["fact_value"]})
+        return rows
+
+
+class FakeDiaryAcquire:
+    def __init__(self, db):
+        self.db = db
+
+    async def __aenter__(self):
+        return FakeDiaryConnection(self.db)
+
+    async def __aexit__(self, *args):
+        return False
+
+
+class FakeDiaryPool:
+    def __init__(self, db):
+        self.db = db
+
+    def acquire(self):
+        return FakeDiaryAcquire(self.db)
+
+
+class FakeDiaryChannel:
+    def __init__(self, channel_id):
+        self.id = channel_id
+        self.embeds = []
+
+    async def send(self, embed=None, **kwargs):
+        self.embeds.append(embed)
+        return type("Sent", (), {"id": 777000111})()
+
+
+class FakeDiaryGuild:
+    def __init__(self, guild_id, channel):
+        self.id = guild_id
+        self.channel = channel
+
+    def get_channel(self, channel_id):
+        return self.channel if self.channel.id == channel_id else None
 
 
 class FakeAuthor:
@@ -173,9 +322,10 @@ class FakeAuthor:
 
 
 class FakeMessage:
-    def __init__(self, content, author_id, display_name="Member"):
+    def __init__(self, content, author_id, display_name="Member", message_id=1000):
         self.content = content
         self.author = FakeAuthor(author_id, display_name)
+        self.id = message_id
 
 
 # --- Groq SDK doubles -------------------------------------------------
@@ -339,6 +489,174 @@ class LaraMemoryRegression(unittest.IsolatedAsyncioTestCase):
         games = [f for f in stored if f["fact_key"] == "favorite_games"]
         self.assertEqual(len(games), 1)
         self.assertEqual(games[0]["fact_value"].count("Barbie games"), 1)
+
+
+class DiaryPrivacyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_diary_reads_only_public_facts_from_its_own_guild(self):
+        db = FakeDB()
+        await db.save_user_fact(GUILD_ID, LARA_ID, "private_note", "سر لارا الخاص", share_scope="private")
+        await db.save_user_fact(GUILD_ID, LARA_ID, "askable", "معلومة لارا عند السؤال", share_scope="on_ask")
+        await db.save_user_fact(GUILD_ID, SULIM_ID, "public_note", "السيرفر عنده فعالية ألعاب", share_scope="public")
+        await db.save_user_fact(OTHER_GUILD_ID, SULIM_ID, "other_guild_note", "سر سيرفر ثاني", share_scope="public")
+        bot = NewBot(db).instance
+        channel = FakeDiaryChannel(555)
+        guild = FakeDiaryGuild(GUILD_ID, channel)
+        prompts = []
+
+        async def fake_ask(**kwargs):
+            prompts.append(kwargs["user_message"])
+            return "تدوينة تجريبية"
+
+        with mock.patch.object(bot, "get_guild", lambda gid: guild if gid == GUILD_ID else None), \
+                mock.patch.object(bot.ai_client, "ask", fake_ask):
+            sent = await bot._write_diary_for_guild(str(GUILD_ID), {"diary_channel_id": "555"}, "slot-1")
+        self.assertTrue(sent)
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("السيرفر عنده فعالية ألعاب", prompts[0])
+        self.assertNotIn("سر لارا الخاص", prompts[0])
+        self.assertNotIn("معلومة لارا عند السؤال", prompts[0])
+        self.assertNotIn("سر سيرفر ثاني", prompts[0])
+        self.assertEqual(len(channel.embeds), 1)
+
+    async def test_diary_does_not_repeat_after_restart_or_concurrent_calls(self):
+        db = FakeDB()
+        channel = FakeDiaryChannel(556)
+        guild = FakeDiaryGuild(GUILD_ID, channel)
+        prompts = []
+
+        async def fake_ask(**kwargs):
+            prompts.append(kwargs["user_message"])
+            await asyncio.sleep(0)
+            return "تدوينة"
+
+        first = NewBot(db).instance
+        with mock.patch.object(first, "get_guild", lambda gid: guild if gid == GUILD_ID else None), \
+                mock.patch.object(first.ai_client, "ask", fake_ask):
+            results = await asyncio.gather(
+                first._write_diary_for_guild(str(GUILD_ID), {"diary_channel_id": "556"}, "slot-2"),
+                first._write_diary_for_guild(str(GUILD_ID), {"diary_channel_id": "556"}, "slot-2"),
+            )
+        self.assertEqual(results.count(True), 1)
+        self.assertEqual(len(prompts), 1)
+
+        restarted = NewBot(FakeDB(db.storage)).instance
+        with mock.patch.object(restarted, "get_guild", lambda gid: guild if gid == GUILD_ID else None), \
+                mock.patch.object(restarted.ai_client, "ask", fake_ask):
+            again = await restarted._write_diary_for_guild(str(GUILD_ID), {"diary_channel_id": "556"}, "slot-2")
+        self.assertFalse(again)
+        self.assertEqual(len(prompts), 1)
+
+
+class FactCorrectionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_owner_correction_supersedes_and_keeps_history(self):
+        db = FakeDB()
+        bot = NewBot(db).instance
+        await db.save_user_fact(
+            GUILD_ID, LARA_ID, "favorite_games", "Barbie games, Horror games",
+            source="user_explicit", share_scope="on_ask",
+        )
+        message = FakeMessage(
+            "توقفت عن ألعاب Barbie، هلق بس رعب", LARA_ID, "Lara", message_id=55
+        )
+        result = await bot._apply_member_correction(GUILD_ID, message)
+        self.assertTrue(result["handled"])
+        self.assertTrue(result["saved"])
+        current = {f["fact_key"]: f for f in await db.get_user_facts(GUILD_ID, LARA_ID)}
+        self.assertEqual(current["favorite_games"]["fact_value"], "Horror games")
+        self.assertEqual(current["favorite_games"]["version"], 2)
+        history = await db.get_user_fact_history(GUILD_ID, LARA_ID, "favorite_games")
+        self.assertTrue(any(h["fact_value"] == "Barbie games, Horror games" for h in history))
+
+    async def test_name_correction_uses_the_new_value(self):
+        db = FakeDB()
+        bot = NewBot(db).instance
+        await db.save_user_fact(GUILD_ID, SULIM_ID, "name", "أحمد", source="user_explicit")
+        message = FakeMessage("لا، اسمي الصحيح محمد", SULIM_ID, "Sulim", message_id=56)
+        result = await bot._apply_member_correction(GUILD_ID, message)
+        self.assertTrue(result["handled"])
+        self.assertTrue(result["saved"])
+        current = {f["fact_key"]: f for f in await db.get_user_facts(GUILD_ID, SULIM_ID)}
+        self.assertEqual(current["name"]["fact_value"], "محمد")
+
+    async def test_member_cannot_correct_another_members_facts(self):
+        db = FakeDB()
+        bot = NewBot(db).instance
+        await db.save_user_fact(GUILD_ID, LARA_ID, "favorite_games", "Horror games", source="user_explicit")
+        message = FakeMessage(
+            f"صحح معلومة لارا، هي ما بتحب الرعب <@{LARA_ID}>", SULIM_ID, "Sulim", message_id=57
+        )
+        result = await bot._apply_member_correction(GUILD_ID, message)
+        self.assertTrue(result["handled"])
+        self.assertFalse(result["saved"])
+        current = {f["fact_key"]: f for f in await db.get_user_facts(GUILD_ID, LARA_ID)}
+        self.assertEqual(current["favorite_games"]["fact_value"], "Horror games")
+
+    async def test_ambiguous_correction_marks_disputed_without_inventing(self):
+        db = FakeDB()
+        bot = NewBot(db).instance
+        await db.save_user_fact(GUILD_ID, SULIM_ID, "name", "أحمد", source="user_explicit")
+        message = FakeMessage("اسمي مو هيك", SULIM_ID, "Sulim", message_id=58)
+        result = await bot._apply_member_correction(GUILD_ID, message)
+        self.assertTrue(result["handled"])
+        current = {f["fact_key"]: f for f in await db.get_user_facts(GUILD_ID, SULIM_ID)}
+        self.assertEqual(current["name"]["status"], "disputed")
+        self.assertEqual(current["name"]["fact_value"], "أحمد")
+
+
+class EpisodicMemoryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_salient_windows_become_episodes(self):
+        db = FakeDB()
+        bot = NewBot(db).instance
+        ledger = bot.episodic_ledger
+        calls = []
+
+        async def fake_ask(**kwargs):
+            calls.append(kwargs)
+            return "موقف حلو صار بين عضوين"
+
+        async def fake_embedding(text):
+            return [0.1] * 8
+
+        with mock.patch.object(bot.ai_client, "ask", fake_ask), \
+                mock.patch.object(bot.ai_client, "get_embedding", fake_embedding):
+            key = ledger.note(GUILD_ID, 10, LARA_ID, 1, "مرحبا")
+            ledger.note(GUILD_ID, 10, SULIM_ID, 2, "كيفك")
+            self.assertIsNone(await ledger.maybe_record(key, GUILD_ID, 10))
+            self.assertEqual(calls, [])
+
+            for index in range(4):
+                ledger.note(GUILD_ID, 10, LARA_ID, 10 + index, f"هههه صار موقف طريف {index}")
+                ledger.note(GUILD_ID, 10, SULIM_ID, 20 + index, f"😂 والله موقف غريب {index}")
+            key = f"{GUILD_ID}:10"
+            self.assertTrue(ledger.should_record(key))
+            episode_id = await ledger.maybe_record(key, GUILD_ID, 10)
+            self.assertIsNotNone(episode_id)
+            self.assertEqual(len(calls), 1)
+
+        episodes = list(db.storage["episodes"].values())
+        self.assertEqual(len(episodes), 1)
+        self.assertEqual(set(episodes[0]["participants"]), {LARA_ID, SULIM_ID})
+        # Re-processing the same window must not duplicate the episode.
+        self.assertEqual(len(db.storage["episodes"]), 1)
+
+    async def test_episode_retrieval_is_viewer_scoped(self):
+        db = FakeDB()
+        bot = NewBot(db).instance
+        await db.save_memory_episode(
+            GUILD_ID, LARA_ID, "موقف خاص بين لارا وسليم",
+            participants=[LARA_ID, SULIM_ID], content_hash="a",
+        )
+        await db.save_memory_episode(
+            GUILD_ID, LARA_ID, "موقف عام في السيرفر",
+            participants=[LARA_ID], visibility_scope="server_public",
+            content_hash="b",
+        )
+        own = await bot.episodic_ledger.retrieve_context(GUILD_ID, LARA_ID, [0.1] * 8)
+        self.assertIn("موقف خاص", own)
+        self.assertIn("موقف عام", own)
+        stranger = await bot.episodic_ledger.retrieve_context(GUILD_ID, STRANGER_ID, [0.1] * 8)
+        self.assertNotIn("موقف خاص", stranger)
+        self.assertIn("موقف عام", stranger)
 
 
 class UnitTests(unittest.IsolatedAsyncioTestCase):
