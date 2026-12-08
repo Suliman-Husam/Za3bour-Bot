@@ -241,6 +241,7 @@ class FakeAiohttpResponse:
 class FakeAiohttpSession:
     def __init__(self, response):
         self.response = response
+        self.posts = []
 
     async def __aenter__(self):
         return self
@@ -249,6 +250,7 @@ class FakeAiohttpSession:
         return False
 
     def post(self, *args, **kwargs):
+        self.posts.append({"args": args, "kwargs": kwargs})
         return self.response
 
 
@@ -804,6 +806,54 @@ class UnitTests(unittest.IsolatedAsyncioTestCase):
 
         embedding._client = FakeEmbeddingSDK()
         self.assertEqual(await embedding.get_embedding("hi"), [0.1, 0.2])
+
+    async def test_gemma_thinking_is_disabled_in_payload(self):
+        adapter = bot_module.CloudflareModelAdapter("@cf/google/gemma-4-26b-a4b-it")
+        payload = adapter.build_payload(
+            [{"role": "user", "content": "مرحبا"}], temperature=0.8, max_completion_tokens=350
+        )
+        self.assertEqual(
+            payload["extra_body"]["chat_template_kwargs"],
+            {"enable_thinking": False},
+        )
+
+    async def test_thinking_flag_is_not_sent_to_other_models(self):
+        for model in ("@cf/meta/llama-3.1-8b-instruct", "@cf/openai/gpt-oss-120b"):
+            adapter = bot_module.CloudflareModelAdapter(model)
+            payload = adapter.build_payload([{"role": "user", "content": "hi"}])
+            self.assertNotIn("chat_template_kwargs", payload.get("extra_body") or {})
+
+    async def test_gemma_chat_request_contains_thinking_flag(self):
+        client, sdk = cloudflare_client_with(
+            [FakeCompletion("أهلين يا زلمة 😂")],
+            model="@cf/google/gemma-4-26b-a4b-it",
+        )
+        result = await client.ask_detailed("sys", [], "شو الأخبار يا زعبور؟")
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.text, "أهلين يا زلمة 😂")
+        call = sdk.completions.calls[0]
+        self.assertEqual(call["model"], "@cf/google/gemma-4-26b-a4b-it")
+        self.assertEqual(call["messages"][-1]["content"], "شو الأخبار يا زعبور؟")
+        self.assertEqual(
+            call["extra_body"]["chat_template_kwargs"], {"enable_thinking": False}
+        )
+
+    async def test_gemma_native_run_includes_thinking_flag(self):
+        client, _ = cloudflare_client_with(
+            [], model="@cf/google/gemma-4-26b-a4b-it"
+        )
+        session = FakeAiohttpSession(
+            FakeAiohttpResponse(200, {"success": True, "result": {"response": "ok"}})
+        )
+        with mock.patch.object(
+            bot_module.aiohttp, "ClientSession", lambda *a, **k: session
+        ), mock.patch.object(bot_module.aiohttp, "ClientTimeout", lambda *a, **k: None):
+            result = await client._native_run(
+                [{"role": "user", "content": "مرحبا"}], 0.8, 350, "chat"
+            )
+        self.assertEqual(result.status, "ok")
+        sent = session.posts[0]["kwargs"]["json"]
+        self.assertEqual(sent["chat_template_kwargs"], {"enable_thinking": False})
 
     async def test_mood_images_match_current_state(self):
         cases = {

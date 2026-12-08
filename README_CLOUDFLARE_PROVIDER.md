@@ -101,6 +101,20 @@ the vector space, so old stored vectors must be regenerated before RAG
 similarity search is meaningful. The bot logs a warning if the configured
 dimensions do not match the database.
 
+## Gemma 4 thinking mode
+
+For `@cf/google/gemma-4-26b-a4b-it` the adapter sends the official Workers AI
+switch:
+
+```json
+{"chat_template_kwargs": {"enable_thinking": false}}
+```
+
+This disables reasoning tokens for that model only. The exact model ID is
+checked, so no other Cloudflare model ever receives a Gemma-specific setting.
+The same value is included in the native `/ai/run` payload when that transport
+is used. `max_tokens` is not used as a substitute for disabling thinking.
+
 ## Errors and logs
 
 Cloudflare requests use the same safe logging as Groq:
