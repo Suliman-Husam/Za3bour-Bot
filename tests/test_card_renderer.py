@@ -110,6 +110,11 @@ class CardRendererTests(unittest.TestCase):
         self.assertIn("header", layout.fields)
         self.assertEqual(layout.fields["header"].size, 20)
 
+    def test_sanitize_removes_unsupported_glyphs(self):
+        self.assertEqual(cr.sanitize_card_text("𝕊𝕦𝕝𝕚 🎮 سليمان"), "سليمان")
+        self.assertEqual(cr.sanitize_card_text("<@123> مرحبا"), "مرحبا")
+        self.assertEqual(cr.sanitize_card_text("CS2 • GTA 6"), "CS2 • GTA 6")
+
 
 if __name__ == "__main__":
     unittest.main()
