@@ -190,7 +190,7 @@ EPISODIC_RETRIEVAL_LIMIT = max(1, int(os.getenv("EPISODIC_RETRIEVAL_LIMIT", "3")
 EPISODIC_MAX_DISTANCE = float(os.getenv("EPISODIC_MAX_DISTANCE", "0.60"))
 
 # Relationship card image (optional: text card is the fallback)
-RELATIONSHIP_CARD_TEMPLATE = os.getenv("RELATIONSHIP_CARD_TEMPLATE", "cards/relationship_card.png").strip()
+RELATIONSHIP_CARD_TEMPLATE = os.getenv("RELATIONSHIP_CARD_TEMPLATE", "cards/relationship_card.jpeg").strip()
 RELATIONSHIP_CARD_LAYOUT = os.getenv("RELATIONSHIP_CARD_LAYOUT", "cards/relationship_card.json").strip()
 CARD_AVATAR_TIMEOUT = max(1.0, float(os.getenv("CARD_AVATAR_TIMEOUT", "5")))
 
@@ -4897,8 +4897,11 @@ class ZaboorBot(commands.Bot):
             "speech": "منيح أشوفك هون!" if is_self else f"أهلين {display}!",
             "name": display,
             "handle": f"@{username}" if username else "",
-            "tier": f"{label} • من {days_text}",
-            "online": f"{SERVER_NAME} • Discord",
+            "tier": label,
+            "days": (
+                f"منعرف بعض من {days_text}" if days_known is not None
+                else "مدة التعارف غير معروفة"
+            ),
             "interactions": (
                 f"التفاعلات: {interaction_total}" if is_self
                 else f"المواقف المشتركة: {len(shared)}"
@@ -6271,7 +6274,7 @@ async def setup_slash_commands(bot: ZaboorBot):
         renderer = bot._get_card_renderer()
         if renderer is not None:
             avatar_bytes = await bot._fetch_avatar_bytes(target)
-            image_bytes = renderer.render(data, avatar_bytes)
+            image_bytes = renderer.render(data, avatar_bytes, avatar_label=target.display_name)
         if image_bytes:
             await interaction.followup.send(
                 file=discord.File(io.BytesIO(image_bytes), filename="relationship.png"),

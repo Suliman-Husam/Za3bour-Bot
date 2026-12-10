@@ -85,6 +85,13 @@ class CardRendererTests(unittest.TestCase):
         output = self.renderer.render({"name": "With Avatar"}, buffer.getvalue())
         self.assertIsNotNone(output)
 
+    def test_avatar_falls_back_to_an_initial(self):
+        output = self.renderer.render({"name": "Sulim"}, avatar_label="S")
+        self.assertIsNotNone(output)
+        arabic = self.renderer.render({"name": "سليمان"}, avatar_label="س")
+        if self.renderer.can_shape_arabic():
+            self.assertIsNotNone(arabic)
+
     def test_arabic_is_shaped_or_honestly_falls_back(self):
         data = {"name": "زعبور", "memory": "صار موقف طريف اليوم"}
         output = self.renderer.render(data)

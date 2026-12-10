@@ -8,6 +8,6 @@ google-genai>=1.0.0
 pgvector
 Pillow
 aiohttp>=3.9.0
-# Optional for Arabic text on generated cards when Pillow lacks Raqm:
-# arabic-reshaper
-# python-bidi
+# Arabic shaping for generated cards when Pillow lacks Raqm:
+arabic-reshaper
+python-bidi
