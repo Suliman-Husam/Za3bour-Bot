@@ -4922,18 +4922,16 @@ class ZaboorBot(commands.Bot):
                 f"منعرف بعض من {days_text}" if days_known is not None
                 else "مدة التعارف غير معروفة"
             ),
-            "interactions": (
-                f"التفاعلات: {interaction_total}" if is_self
-                else f"المواقف المشتركة: {len(shared)}"
-            ),
-            "level": (
-                f"المواقف: {len(episodes)}" if is_self
-                else f"معلومات معلنة: {len(facts)}"
-            ),
+            "level_detail": label,
+            "interactions_label": "التفاعلات" if is_self else "مواقف مشتركة",
+            "interactions": str(interaction_total) if is_self else str(len(shared)),
+            "level_label": "المواقف" if is_self else "معلومات معلنة",
+            "level": str(len(episodes)) if is_self else str(len(facts)),
             "last_memory_label": "آخر موقف" if latest_text else "",
             "last_memory": latest_text,
             "memory_meta": latest_meta,
-            "interests": ("اهتمامات: " + "، ".join(interests)) if interests else "",
+            "interests_label": "الاهتمامات" if interests else "",
+            "interests": "، ".join(interests),
             "interest_1": chips[0] if len(chips) > 0 else "",
             "interest_2": chips[1] if len(chips) > 1 else "",
             "interest_3": chips[2] if len(chips) > 2 else "",
