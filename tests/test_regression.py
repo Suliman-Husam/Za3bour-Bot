@@ -454,6 +454,14 @@ class FakeAiohttpGetSession:
         return False
 
 
+class FakeInteraction:
+    def __init__(self, guild_id, user):
+        self.guild = type("Guild", (), {"id": guild_id})()
+        self.user = user
+        self.response = mock.AsyncMock()
+        self.followup = mock.AsyncMock()
+
+
 # --- Groq SDK doubles -------------------------------------------------
 class FakeChoice:
     def __init__(self, content):
@@ -927,6 +935,24 @@ class RelationshipCardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(counts.get("الحقائق"), "1")
         self.assertEqual(counts.get("المواقف"), "1")
         self.assertTrue(data["interactions"].startswith("التفاعلات:"))
+
+    async def test_relationship_command_is_self_only_and_renders(self):
+        db = FakeDB()
+        bot = NewBot(db).instance
+        renderer = mock.Mock()
+        renderer.render = mock.Mock(return_value=None)
+        with mock.patch.object(bot, "_get_card_renderer", return_value=renderer), \
+                mock.patch.object(bot, "_fetch_avatar_bytes", mock.AsyncMock(return_value=None)):
+            await bot_module.setup_slash_commands(bot)
+            command = bot.tree.get_command("relationship")
+            self.assertIsNotNone(command)
+            self.assertEqual(list(command.parameters), [])
+            interaction = FakeInteraction(GUILD_ID, FakeUser(LARA_ID, "Lara"))
+            await command.callback(interaction)
+        renderer.render.assert_called_once()
+        args, kwargs = renderer.render.call_args
+        self.assertEqual(kwargs.get("avatar_label"), args[0].get("name"))
+        interaction.followup.send.assert_awaited_once()
 
 
 class UnitTests(unittest.IsolatedAsyncioTestCase):

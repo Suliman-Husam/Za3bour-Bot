@@ -6273,20 +6273,15 @@ async def setup_slash_commands(bot: ZaboorBot):
         await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
     @tree.command(name="relationship", description="بطاقة العلاقة بينك وبين زعبور")
-    @app_commands.describe(member="عضو معيّن (اختياري)")
-    async def cmd_relationship(interaction: discord.Interaction, member: discord.Member = None):
+    async def cmd_relationship(interaction: discord.Interaction):
         if not interaction.guild:
             await interaction.response.send_message("هذا الأمر يعمل داخل السيرفر فقط.", ephemeral=True); return
         if not bot.db or bot.db.pool is None:
             await interaction.response.send_message("الذاكرة غير متاحة هلق.", ephemeral=True); return
-        target = member or interaction.user
-        bot_id = bot.user.id if bot.user else 0
-        if getattr(target, "bot", False) and target.id != bot_id:
-            await interaction.response.send_message("ما عندي علاقة محفوظة مع بوت ثاني 😅", ephemeral=True); return
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             data, embed = await bot._build_relationship_card(
-                interaction.guild.id, interaction.user.id, target.id
+                interaction.guild.id, interaction.user.id, interaction.user.id
             )
         except Exception as e:
             logger.error(f"[RELATIONSHIP CMD] data failed: {type(e).__name__}")
@@ -6294,8 +6289,8 @@ async def setup_slash_commands(bot: ZaboorBot):
         image_bytes = None
         renderer = bot._get_card_renderer()
         if renderer is not None:
-            avatar_bytes = await bot._fetch_avatar_bytes(target)
-            image_bytes = renderer.render(data, avatar_bytes, avatar_label=card_name)
+            avatar_bytes = await bot._fetch_avatar_bytes(interaction.user)
+            image_bytes = renderer.render(data, avatar_bytes, avatar_label=data.get("name", ""))
         if image_bytes:
             await interaction.followup.send(
                 file=discord.File(io.BytesIO(image_bytes), filename="relationship.png"),
