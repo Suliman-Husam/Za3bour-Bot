@@ -1,0 +1,23 @@
+{
+  "template": "cards/relationship_card.png",
+  "avatar": {"box": [0.055, 0.20, 0.235, 0.475], "shape": "circle"},
+  "fields": {
+    "header":         {"box": [0.035, 0.030, 0.47, 0.085],  "size": 30, "min_size": 16, "color": "#F2D9A0", "align": "left",   "max_lines": 1},
+    "badge1":         {"box": [0.040, 0.105, 0.220, 0.145], "size": 16, "min_size": 10, "color": "#E8E2DA", "align": "center", "max_lines": 1},
+    "badge2":         {"box": [0.235, 0.105, 0.420, 0.145], "size": 16, "min_size": 10, "color": "#E8E2DA", "align": "center", "max_lines": 1},
+    "speech":         {"box": [0.665, 0.100, 0.835, 0.175], "size": 16, "min_size": 10, "color": "#F4E9DA", "align": "center", "max_lines": 3},
+    "name":           {"box": [0.045, 0.495, 0.295, 0.550], "size": 38, "min_size": 18, "color": "#FFFFFF", "align": "center", "max_lines": 1},
+    "handle":         {"box": [0.045, 0.555, 0.295, 0.595], "size": 18, "min_size": 10, "color": "#D8B98A", "align": "center", "max_lines": 1},
+    "tier":           {"box": [0.045, 0.610, 0.295, 0.650], "size": 15, "min_size": 10, "color": "#F2D9A0", "align": "center", "max_lines": 1},
+    "online":         {"box": [0.045, 0.685, 0.295, 0.715], "size": 14, "min_size": 10, "color": "#C9C2B8", "align": "center", "max_lines": 1},
+    "interactions":   {"box": [0.315, 0.225, 0.495, 0.300], "size": 22, "min_size": 12, "color": "#FFFFFF", "align": "right",  "max_lines": 2},
+    "level":          {"box": [0.515, 0.225, 0.720, 0.300], "size": 22, "min_size": 12, "color": "#FFFFFF", "align": "right",  "max_lines": 2},
+    "last_memory":    {"box": [0.315, 0.365, 0.620, 0.635], "size": 18, "min_size": 11, "color": "#F1E8DD", "align": "right",  "max_lines": 8},
+    "memory_meta":    {"box": [0.315, 0.640, 0.620, 0.675], "size": 12, "min_size": 9,  "color": "#BDB2A5", "align": "right",  "max_lines": 1},
+    "interests":      {"box": [0.640, 0.365, 0.945, 0.430], "size": 18, "min_size": 11, "color": "#F1E8DD", "align": "right",  "max_lines": 2},
+    "interest_1":     {"box": [0.645, 0.625, 0.735, 0.665], "size": 14, "min_size": 9,  "color": "#F4E9DA", "align": "center", "max_lines": 1},
+    "interest_2":     {"box": [0.745, 0.625, 0.835, 0.665], "size": 14, "min_size": 9,  "color": "#F4E9DA", "align": "center", "max_lines": 1},
+    "interest_3":     {"box": [0.845, 0.625, 0.935, 0.665], "size": 14, "min_size": 9,  "color": "#F4E9DA", "align": "center", "max_lines": 1},
+    "quote":          {"box": [0.315, 0.730, 0.950, 0.790], "size": 16, "min_size": 10, "color": "#F2D9A0", "align": "center", "max_lines": 1}
+  }
+}

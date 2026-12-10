@@ -218,6 +218,23 @@ class UserProfileDB:
         CREATE INDEX IF NOT EXISTS idx_memory_episodes_embedding
             ON memory_episodes USING hnsw (embedding vector_cosine_ops);
 
+        -- Per-member relationship state: shapes tone only, grants nothing.
+        CREATE TABLE IF NOT EXISTS relationship_state (
+            guild_id BIGINT NOT NULL,
+            user_id BIGINT NOT NULL,
+            familiarity REAL NOT NULL DEFAULT 0.10,
+            trust REAL NOT NULL DEFAULT 0.30,
+            affection REAL NOT NULL DEFAULT 0.30,
+            interaction_count INTEGER NOT NULL DEFAULT 0,
+            shared_experiences INTEGER NOT NULL DEFAULT 0,
+            boundaries JSONB NOT NULL DEFAULT '[]'::jsonb,
+            communication_style TEXT NOT NULL DEFAULT 'auto',
+            summary TEXT NOT NULL DEFAULT '',
+            last_interaction_at TIMESTAMPTZ,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (guild_id, user_id)
+        );
+
         CREATE TABLE IF NOT EXISTS conversation_summaries (
             id BIGSERIAL PRIMARY KEY,
             guild_id BIGINT NOT NULL,
@@ -465,6 +482,142 @@ class UserProfileDB:
             return True
         except Exception as e:
             logger.error(f"touch_memory_episodes error: {type(e).__name__}")
+            return False
+
+    async def get_user_memory_episodes(self, guild_id: int, user_id: int, limit: int = 10) -> List[Dict[str, Any]]:
+        """Episodes the member owns or took part in; never anybody else's."""
+        if self.pool is None: return []
+        try:
+            async with self.pool.acquire() as conn:
+                rows = await conn.fetch(
+                    "SELECT id, summary, event_type, importance, visibility_scope, "
+                    "owner_user_id, event_timestamp, created_at FROM memory_episodes "
+                    "WHERE guild_id=$1 AND (owner_user_id=$2 OR $2 = ANY(participants)) "
+                    "ORDER BY event_timestamp DESC LIMIT $3",
+                    guild_id, user_id, limit,
+                )
+                return [dict(r) for r in rows]
+        except Exception as e:
+            logger.error(f"get_user_memory_episodes error: {type(e).__name__}")
+            return []
+
+    async def get_shared_memory_episodes(self, guild_id: int, viewer_id: int, target_id: int, limit: int = 3) -> List[Dict[str, Any]]:
+        """Episodes both members took part in; the only episodes shown about others."""
+        if self.pool is None: return []
+        try:
+            async with self.pool.acquire() as conn:
+                rows = await conn.fetch(
+                    "SELECT id, summary, event_type, importance, event_timestamp "
+                    "FROM memory_episodes "
+                    "WHERE guild_id=$1 AND $2 = ANY(participants) AND $3 = ANY(participants) "
+                    "ORDER BY event_timestamp DESC LIMIT $4",
+                    guild_id, viewer_id, target_id, limit,
+                )
+                return [dict(r) for r in rows]
+        except Exception as e:
+            logger.error(f"get_shared_memory_episodes error: {type(e).__name__}")
+            return []
+
+    async def delete_memory_episode_for_user(self, guild_id: int, user_id: int, episode_id: int) -> bool:
+        """Delete an owned episode, or only remove the member from a shared one."""
+        if self.pool is None: return False
+        try:
+            async with self.pool.acquire() as conn:
+                async with conn.transaction():
+                    row = await conn.fetchrow(
+                        "SELECT owner_user_id, participants FROM memory_episodes "
+                        "WHERE id=$1 AND guild_id=$2",
+                        episode_id, guild_id,
+                    )
+                    if row is None:
+                        return False
+                    if int(row["owner_user_id"]) == int(user_id):
+                        await conn.execute(
+                            "DELETE FROM memory_episodes WHERE id=$1 AND guild_id=$2",
+                            episode_id, guild_id,
+                        )
+                        return True
+                    if user_id in list(row["participants"] or []):
+                        await conn.execute(
+                            "UPDATE memory_episodes SET participants=array_remove(participants,$3) "
+                            "WHERE id=$1 AND guild_id=$2",
+                            episode_id, guild_id, user_id,
+                        )
+                        return True
+                    return False
+        except Exception as e:
+            logger.error(f"delete_memory_episode_for_user error: {type(e).__name__}")
+            return False
+
+    # ------------------------------------------------------------------
+    # Relationship state (internal tone only; never permissions)
+    # ------------------------------------------------------------------
+    async def get_relationship_state(self, guild_id: int, user_id: int) -> Optional[Dict[str, Any]]:
+        if self.pool is None: return None
+        try:
+            async with self.pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    "SELECT * FROM relationship_state WHERE guild_id=$1 AND user_id=$2",
+                    guild_id, user_id,
+                )
+                if row is None: return None
+                data = dict(row)
+                data["boundaries"] = self._parse_json_field(data.get("boundaries"), [])
+                return data
+        except Exception as e:
+            logger.error(f"get_relationship_state error: {type(e).__name__}")
+            return None
+
+    async def save_relationship_state(self, guild_id: int, user_id: int, state: Dict[str, Any]) -> bool:
+        if self.pool is None: return False
+        try:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO relationship_state
+                        (guild_id, user_id, familiarity, trust, affection,
+                         interaction_count, shared_experiences, boundaries,
+                         communication_style, summary, last_interaction_at, updated_at)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,NOW())
+                    ON CONFLICT (guild_id, user_id) DO UPDATE SET
+                        familiarity=EXCLUDED.familiarity,
+                        trust=EXCLUDED.trust,
+                        affection=EXCLUDED.affection,
+                        interaction_count=EXCLUDED.interaction_count,
+                        shared_experiences=EXCLUDED.shared_experiences,
+                        boundaries=EXCLUDED.boundaries,
+                        communication_style=EXCLUDED.communication_style,
+                        summary=EXCLUDED.summary,
+                        last_interaction_at=EXCLUDED.last_interaction_at,
+                        updated_at=NOW()
+                    """,
+                    guild_id, user_id,
+                    float(state.get("familiarity", 0.1)),
+                    float(state.get("trust", 0.3)),
+                    float(state.get("affection", 0.3)),
+                    int(state.get("interaction_count", 0) or 0),
+                    int(state.get("shared_experiences", 0) or 0),
+                    self._to_jsonb(state.get("boundaries") or []),
+                    str(state.get("communication_style", "auto"))[:30],
+                    str(state.get("summary", ""))[:300],
+                    state.get("last_interaction_at"),
+                )
+            return True
+        except Exception as e:
+            logger.error(f"save_relationship_state error: {type(e).__name__}")
+            return False
+
+    async def delete_relationship_state(self, guild_id: int, user_id: int) -> bool:
+        if self.pool is None: return False
+        try:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    "DELETE FROM relationship_state WHERE guild_id=$1 AND user_id=$2",
+                    guild_id, user_id,
+                )
+            return True
+        except Exception as e:
+            logger.error(f"delete_relationship_state error: {type(e).__name__}")
             return False
 
     async def _apply_safe_migrations(self):
@@ -758,7 +911,7 @@ class UserProfileDB:
         try:
             async with self.pool.acquire() as conn:
                 async with conn.transaction():
-                    for t in ("user_profiles", "user_memories", "user_interests", "user_preferences", "user_recent_topics", "user_mood_state", "moderation_events", "daily_mood_state", "user_facts", "user_fact_history", "conversation_summaries"):
+                    for t in ("user_profiles", "user_memories", "user_interests", "user_preferences", "user_recent_topics", "user_mood_state", "moderation_events", "daily_mood_state", "user_facts", "user_fact_history", "conversation_summaries", "relationship_state"):
                         await conn.execute(f"DELETE FROM {t} WHERE guild_id=$1 AND user_id=$2", guild_id, user_id)
                     # Episodes owned by the member go; shared ones just lose them.
                     await conn.execute(
