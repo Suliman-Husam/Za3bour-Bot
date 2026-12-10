@@ -50,7 +50,7 @@ class FakeDB:
             "facts": {}, "image_counts": {}, "knowledge": {},
             "proactive": {}, "movies": {}, "movie_schedule": {},
             "bored": {}, "bored_rolls": {}, "diary": set(), "fact_history": {},
-            "episodes": {},
+            "episodes": {}, "relationships": {}, "profiles": {},
         }
         self.pool = FakeDiaryPool(self)
         self._lock = asyncio.Lock()
@@ -254,6 +254,51 @@ class FakeDB:
                 episode["access_count"] = episode.get("access_count", 0) + 1
         return True
 
+    async def get_user_memory_episodes(self, guild_id, user_id, limit=10):
+        rows = []
+        for episode in self.storage.get("episodes", {}).values():
+            if episode["guild_id"] != guild_id:
+                continue
+            if episode["owner_user_id"] == user_id or user_id in episode["participants"]:
+                rows.append(dict(episode))
+        return rows[:limit]
+
+    async def delete_memory_episode_for_user(self, guild_id, user_id, episode_id):
+        for key, episode in list(self.storage.get("episodes", {}).items()):
+            if episode["id"] != episode_id or episode["guild_id"] != guild_id:
+                continue
+            if episode["owner_user_id"] == user_id:
+                del self.storage["episodes"][key]
+                return True
+            if user_id in episode["participants"]:
+                episode["participants"] = [p for p in episode["participants"] if p != user_id]
+                return True
+        return False
+
+    async def get_shared_memory_episodes(self, guild_id, viewer_id, target_id, limit=3):
+        rows = []
+        for episode in self.storage.get("episodes", {}).values():
+            if episode["guild_id"] != guild_id:
+                continue
+            if viewer_id in episode["participants"] and target_id in episode["participants"]:
+                rows.append(dict(episode))
+        return rows[:limit]
+
+    async def get_user_profile(self, guild_id, user_id):
+        return self.storage.setdefault("profiles", {}).get((guild_id, user_id))
+
+    # --- relationship state ----------------------------------------
+    async def get_relationship_state(self, guild_id, user_id):
+        return self.storage.setdefault("relationships", {}).get((guild_id, user_id))
+
+    async def save_relationship_state(self, guild_id, user_id, state):
+        self.storage.setdefault("relationships", {})[(guild_id, user_id)] = dict(state)
+        return True
+
+    async def delete_relationship_state(self, guild_id, user_id):
+        self.storage.setdefault("relationships", {}).pop((guild_id, user_id), None)
+        return True
+
     async def close(self):
         return None
 
@@ -306,12 +351,16 @@ class FakeDiaryChannel:
 
 
 class FakeDiaryGuild:
-    def __init__(self, guild_id, channel):
+    def __init__(self, guild_id, channel, members=None):
         self.id = guild_id
         self.channel = channel
+        self.members = members or {}
 
     def get_channel(self, channel_id):
-        return self.channel if self.channel.id == channel_id else None
+        return self.channel if self.channel and self.channel.id == channel_id else None
+
+    def get_member(self, user_id):
+        return self.members.get(user_id)
 
 
 class FakeAuthor:
@@ -326,6 +375,83 @@ class FakeMessage:
         self.content = content
         self.author = FakeAuthor(author_id, display_name)
         self.id = message_id
+
+
+class FakeUser:
+    def __init__(self, user_id, name="User"):
+        self.id = user_id
+        self.name = name
+        self.display_name = name
+        self.mention = f"<@{user_id}>"
+
+
+class FakeAttachment:
+    def __init__(self, content_type="image/png", filename="image.png",
+                 url="https://example.invalid/image.png"):
+        self.content_type = content_type
+        self.filename = filename
+        self.url = url
+
+
+class FakeChannel:
+    def __init__(self, channel_id):
+        self.id = channel_id
+        self.sent = []
+
+    async def send(self, *args, **kwargs):
+        self.sent.append((args, kwargs))
+        return None
+
+
+class FakeDiscordMessage:
+    def __init__(self, content, author, channel, guild_id=GUILD_ID,
+                 attachments=None, mentions=None, reference=None, message_id=9000):
+        self.content = content
+        self.author = author
+        self.channel = channel
+        self.guild = type("Guild", (), {"id": guild_id})()
+        self.id = message_id
+        self.attachments = attachments or []
+        self.mentions = mentions or []
+        self.reference = reference
+        self.replies = []
+
+    async def reply(self, text, **kwargs):
+        self.replies.append(text)
+        return None
+
+
+class FakeGetResponse:
+    status = 200
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    async def read(self):
+        return b"fake-image-bytes"
+
+
+class FakeHttpGet:
+    def __init__(self):
+        self.urls = []
+
+    def get(self, url):
+        self.urls.append(url)
+        return FakeGetResponse()
+
+
+class FakeAiohttpGetSession:
+    def __init__(self):
+        self.http = FakeHttpGet()
+
+    async def __aenter__(self):
+        return self.http
+
+    async def __aexit__(self, *args):
+        return False
 
 
 # --- Groq SDK doubles -------------------------------------------------
@@ -657,6 +783,150 @@ class EpisodicMemoryTests(unittest.IsolatedAsyncioTestCase):
         stranger = await bot.episodic_ledger.retrieve_context(GUILD_ID, STRANGER_ID, [0.1] * 8)
         self.assertNotIn("موقف خاص", stranger)
         self.assertIn("موقف عام", stranger)
+
+
+class MediaReplyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unprompted_image_is_ignored_without_quota_or_vision(self):
+        db = FakeDB()
+        bot = NewBot(db).instance
+        channel = FakeChannel(500)
+        message = FakeDiscordMessage(
+            "", FakeUser(SULIM_ID, "Sulim"), channel,
+            attachments=[FakeAttachment()],
+        )
+        quota = mock.AsyncMock(return_value=[])
+        vision = mock.AsyncMock(return_value="ما لازم ينرد")
+        commands = mock.AsyncMock()
+        with mock.patch.object(bot_module.ZaboorBot, "user", FakeUser(BOT_ID, "Za3bour")), \
+                mock.patch.object(bot_module, "MODERATION_ENABLED", False), \
+                mock.patch.object(bot, "_enforce_image_quota", quota), \
+                mock.patch.object(bot.ai_client, "ask_vision", vision), \
+                mock.patch.object(bot, "process_commands", commands):
+            await bot.on_message(message)
+        quota.assert_not_awaited()
+        vision.assert_not_awaited()
+        self.assertEqual(message.replies, [])
+        commands.assert_awaited_once_with(message)
+
+    async def test_mentioned_image_is_analyzed(self):
+        db = FakeDB()
+        bot = NewBot(db).instance
+        bot_user = FakeUser(BOT_ID, "Za3bour")
+        channel = FakeChannel(501)
+        attachment = FakeAttachment()
+        message = FakeDiscordMessage(
+            f"<@{BOT_ID}> شو رأيك بالصورة؟", FakeUser(SULIM_ID, "Sulim"), channel,
+            attachments=[attachment], mentions=[bot_user],
+        )
+        quota = mock.AsyncMock(return_value=[attachment])
+        vision = mock.AsyncMock(return_value="صورة حلوة يا زلمة")
+        commands = mock.AsyncMock()
+        with mock.patch.object(bot_module.ZaboorBot, "user", bot_user), \
+                mock.patch.object(bot_module, "MODERATION_ENABLED", False), \
+                mock.patch.object(bot, "_enforce_image_quota", quota), \
+                mock.patch.object(bot.ai_client, "ask_vision", vision), \
+                mock.patch.object(bot.ai_client, "supports_vision", lambda: True), \
+                mock.patch.object(bot, "process_commands", commands), \
+                mock.patch.object(bot_module.aiohttp, "ClientSession", lambda *a, **k: FakeAiohttpGetSession()):
+            await bot.on_message(message)
+        quota.assert_awaited_once()
+        vision.assert_awaited_once()
+        self.assertEqual(len(message.replies), 1)
+        self.assertIn("صورة حلوة", message.replies[0])
+
+
+class RelationshipStateTests(unittest.IsolatedAsyncioTestCase):
+    async def test_each_member_has_an_independent_relationship(self):
+        db = FakeDB()
+        bot = NewBot(db).instance
+        await bot._touch_relationship(GUILD_ID, LARA_ID, "chat")
+        await bot._touch_relationship(GUILD_ID, SULIM_ID, "chat")
+        lara = await db.get_relationship_state(GUILD_ID, LARA_ID)
+        sulim = await db.get_relationship_state(GUILD_ID, SULIM_ID)
+        self.assertEqual(lara["interaction_count"], 1)
+        self.assertEqual(sulim["interaction_count"], 1)
+        self.assertIsNot(lara, sulim)
+
+    async def test_repeated_messages_do_not_inflate_relationship(self):
+        db = FakeDB()
+        bot = NewBot(db).instance
+        first = await bot._touch_relationship(GUILD_ID, LARA_ID, "chat")
+        second = await bot._touch_relationship(GUILD_ID, LARA_ID, "chat")
+        self.assertEqual(first["interaction_count"], 1)
+        self.assertEqual(second["interaction_count"], 1)
+
+
+class MemoryCommandTests(unittest.IsolatedAsyncioTestCase):
+    async def test_memory_options_are_owner_scoped_and_delete_is_minimal(self):
+        db = FakeDB()
+        bot = NewBot(db).instance
+        await db.save_user_fact(GUILD_ID, LARA_ID, "favorite_games", "Horror games", source="user_explicit")
+        await db.save_user_fact(GUILD_ID, SULIM_ID, "name", "Sulim", source="user_explicit")
+        await db.save_memory_episode(GUILD_ID, LARA_ID, "موقف خاص", participants=[LARA_ID], content_hash="x")
+        await db.save_memory_episode(GUILD_ID, LARA_ID, "موقف مشترك", participants=[LARA_ID, SULIM_ID], content_hash="y")
+
+        lara_view = bot_module.MemoryView(bot, GUILD_ID, LARA_ID)
+        values = [option.value for option in await lara_view._build_options()]
+        self.assertIn("fact:favorite_games", values)
+        self.assertNotIn("fact:name", values)
+        self.assertIn("episode:1", values)
+        self.assertIn("episode:2", values)
+
+        self.assertFalse(await lara_view._delete("fact:name"))
+        self.assertTrue(await lara_view._delete("fact:favorite_games"))
+        self.assertEqual(await db.get_user_facts(GUILD_ID, LARA_ID), [])
+        self.assertTrue(await db.get_user_fact_history(GUILD_ID, LARA_ID, "favorite_games"))
+
+        sulim_view = bot_module.MemoryView(bot, GUILD_ID, SULIM_ID)
+        self.assertTrue(await sulim_view._delete("episode:2"))
+        shared = db.storage["episodes"]["y"]
+        self.assertNotIn(SULIM_ID, shared["participants"])
+        self.assertIn(LARA_ID, shared["participants"])
+
+    async def test_memory_embed_never_contains_another_member_data(self):
+        db = FakeDB()
+        bot = NewBot(db).instance
+        await db.save_user_fact(GUILD_ID, LARA_ID, "private_note", "سر لارا", share_scope="private")
+        view = bot_module.MemoryView(bot, GUILD_ID, SULIM_ID)
+        with mock.patch.object(bot, "_get_user_profile", mock.AsyncMock(return_value={})):
+            embed = await view.build_embed()
+        text = (embed.title or "") + (embed.description or "")
+        text += " ".join(f"{field.name} {field.value}" for field in embed.fields)
+        self.assertNotIn("سر لارا", text)
+
+
+class RelationshipCardTests(unittest.IsolatedAsyncioTestCase):
+    async def test_other_member_card_is_privacy_scoped(self):
+        db = FakeDB()
+        bot = NewBot(db).instance
+        await db.save_user_fact(GUILD_ID, LARA_ID, "private_note", "سر لارا الخاص", share_scope="private")
+        await db.save_user_fact(GUILD_ID, LARA_ID, "favorite_games", "Horror games", share_scope="on_ask", source="user_explicit")
+        await db.save_memory_episode(GUILD_ID, LARA_ID, "موقف مشترك بينهم", participants=[LARA_ID, SULIM_ID], content_hash="shared")
+        await db.save_memory_episode(GUILD_ID, LARA_ID, "موقف خاص بلارا", participants=[LARA_ID], content_hash="private")
+        guild = FakeDiaryGuild(GUILD_ID, None, members={LARA_ID: FakeUser(LARA_ID, "Lara")})
+        with mock.patch.object(bot, "get_guild", lambda gid: guild if gid == GUILD_ID else None):
+            data, embed = await bot._build_relationship_card(GUILD_ID, SULIM_ID, LARA_ID)
+        text = (embed.title or "") + " ".join(f"{field.name} {field.value}" for field in embed.fields)
+        self.assertNotIn("سر لارا الخاص", text)
+        self.assertNotIn("موقف خاص بلارا", text)
+        self.assertIn("موقف مشترك بينهم", text)
+        self.assertIn("Horror games", text)
+        self.assertEqual(data["interactions"], "المواقف المشتركة: 1")
+
+    async def test_self_card_shows_own_memory_only(self):
+        db = FakeDB()
+        bot = NewBot(db).instance
+        await db.save_user_fact(GUILD_ID, LARA_ID, "private_note", "سر لارا الخاص", share_scope="private")
+        await db.save_memory_episode(GUILD_ID, LARA_ID, "موقف خاص بلارا", participants=[LARA_ID], content_hash="private")
+        guild = FakeDiaryGuild(GUILD_ID, None, members={LARA_ID: FakeUser(LARA_ID, "Lara")})
+        with mock.patch.object(bot, "get_guild", lambda gid: guild if gid == GUILD_ID else None):
+            data, embed = await bot._build_relationship_card(GUILD_ID, LARA_ID, LARA_ID)
+        text = (embed.title or "") + " ".join(f"{field.name} {field.value}" for field in embed.fields)
+        self.assertIn("موقف خاص بلارا", text)
+        counts = {field.name: field.value for field in embed.fields}
+        self.assertEqual(counts.get("الحقائق"), "1")
+        self.assertEqual(counts.get("المواقف"), "1")
+        self.assertTrue(data["interactions"].startswith("التفاعلات:"))
 
 
 class UnitTests(unittest.IsolatedAsyncioTestCase):

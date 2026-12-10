@@ -6,12 +6,14 @@ from __future__ import annotations
 
 import sys
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_DIR))
 
 import memory_core as mc  # noqa: E402
+import relationship_core as rc  # noqa: E402
 
 
 class FactVersioningTests(unittest.TestCase):
@@ -78,6 +80,36 @@ class CorrectionParsingTests(unittest.TestCase):
         )
         self.assertGreater(lively, quiet)
         self.assertEqual(mc.episode_salience(["احفظ هذا الموقف"], 1), 1.0)
+
+
+class RelationshipCoreTests(unittest.TestCase):
+    def test_labels_change_with_familiarity(self):
+        self.assertEqual(rc.relationship_label({"familiarity": 0.05}), "عضو جديد")
+        self.assertEqual(rc.relationship_label({"familiarity": 0.35}), "منعرف بعض من فترة")
+        self.assertEqual(rc.relationship_label({"familiarity": 0.8}), "صاحب قديم")
+
+    def test_events_are_bounded_and_do_not_mutate_input(self):
+        state = {"familiarity": 0.99, "trust": 0.5, "affection": 0.5}
+        updated = rc.apply_event(state, "praise")
+        self.assertLessEqual(updated["familiarity"], 1.0)
+        self.assertEqual(state["familiarity"], 0.99)
+
+    def test_update_window_prevents_per_message_changes(self):
+        now = datetime.now(timezone.utc)
+        self.assertTrue(rc.should_update(None, now))
+        self.assertFalse(rc.should_update(now, now))
+        self.assertTrue(rc.should_update(now - timedelta(minutes=11), now))
+
+    def test_context_respects_boundaries_and_hides_numbers(self):
+        state = {
+            "familiarity": 0.8, "trust": 0.7, "affection": 0.6,
+            "boundaries": ["ما تحكي عن السياسة"],
+        }
+        text = rc.build_relationship_context(state)
+        self.assertIn("ما تحكي عن السياسة", text)
+        self.assertNotIn("0.8", text)
+        self.assertNotIn("0.7", text)
+        self.assertNotIn("0.6", text)
 
 
 if __name__ == "__main__":

@@ -59,6 +59,10 @@ from context_core import (
     ContextCompiler, ContextBudget, ContextCache, ContextSection,
     estimate_tokens, estimate_messages_tokens, trim_messages_to_budget,
 )
+from relationship_core import (
+    apply_event, build_relationship_context, relationship_label, should_update,
+)
+from card_renderer import CardLayout, CardRenderer
 
 import discord
 from discord import app_commands
@@ -184,6 +188,11 @@ EPISODIC_MIN_SALIENCE = float(os.getenv("EPISODIC_MIN_SALIENCE", "0.55"))
 EPISODIC_MIN_INTERVAL_SECONDS = max(30, int(os.getenv("EPISODIC_MIN_INTERVAL_SECONDS", "600")))
 EPISODIC_RETRIEVAL_LIMIT = max(1, int(os.getenv("EPISODIC_RETRIEVAL_LIMIT", "3")))
 EPISODIC_MAX_DISTANCE = float(os.getenv("EPISODIC_MAX_DISTANCE", "0.60"))
+
+# Relationship card image (optional: text card is the fallback)
+RELATIONSHIP_CARD_TEMPLATE = os.getenv("RELATIONSHIP_CARD_TEMPLATE", "cards/relationship_card.png").strip()
+RELATIONSHIP_CARD_LAYOUT = os.getenv("RELATIONSHIP_CARD_LAYOUT", "cards/relationship_card.json").strip()
+CARD_AVATAR_TIMEOUT = max(1.0, float(os.getenv("CARD_AVATAR_TIMEOUT", "5")))
 
 # Proactive Settings
 PROACTIVE_INTERVAL_HOURS = int(os.getenv("PROACTIVE_INTERVAL_HOURS", "2"))
@@ -4017,6 +4026,134 @@ class BoredView(discord.ui.View):
 # ============================================================
 # 14.2 Deep search interactive flow (V7)
 # ============================================================
+class MemoryView(discord.ui.View):
+    """Ephemeral, owner-scoped view of one member's memories.
+
+    Component values are only references. Every delete re-checks ownership in
+    the database using interaction.user.id, never the component payload.
+    """
+
+    def __init__(self, bot, guild_id: int, user_id: int):
+        super().__init__(timeout=180)
+        self.bot = bot
+        self.guild_id = guild_id
+        self.user_id = user_id
+        not_now = discord.ui.Button(label="Not Now", style=discord.ButtonStyle.secondary)
+        not_now.callback = self._not_now
+        delete = discord.ui.Button(label="Delete This Memory", style=discord.ButtonStyle.danger)
+        delete.callback = self._show_delete_menu
+        self.add_item(not_now)
+        self.add_item(delete)
+
+    async def _not_now(self, interaction):
+        await interaction.response.edit_message(content="تمام، ما رح نلمس شي 🙌", embed=None, view=None)
+
+    async def _show_delete_menu(self, interaction):
+        options = await self._build_options()
+        if not options:
+            await interaction.response.send_message("ما عندي شي محفوظ عنك أحذفه هلق.", ephemeral=True)
+            return
+        select = discord.ui.Select(placeholder="اختار الذكرى اللي بدك تحذفها", options=options)
+        select.callback = self._confirm_selection
+        view = discord.ui.View(timeout=120)
+        view.add_item(select)
+        await interaction.response.edit_message(content="اختار الذكرى:", embed=None, view=view)
+
+    async def _build_options(self):
+        options = []
+        facts = await self.bot.db.get_user_facts(self.guild_id, self.user_id, limit=10)
+        for fact in facts[:10]:
+            options.append(discord.SelectOption(
+                label=("حقيقة: " + str(fact.get("fact_key", "")))[:100],
+                description=(str(fact.get("fact_value", ""))[:100] or None),
+                value=f"fact:{fact.get('fact_key')}",
+            ))
+        episodes = await self.bot.db.get_user_memory_episodes(self.guild_id, self.user_id, limit=10)
+        for episode in episodes[:10]:
+            options.append(discord.SelectOption(
+                label=("موقف: " + str(episode.get("summary", "")))[:100],
+                description=(str(episode.get("event_timestamp") or "")[:100] or None),
+                value=f"episode:{episode.get('id')}",
+            ))
+        return options[:25]
+
+    async def _confirm_selection(self, interaction):
+        value = (interaction.data.get("values") or [""])[0]
+        confirm = discord.ui.Button(label="Confirm Delete", style=discord.ButtonStyle.danger)
+        cancel = discord.ui.Button(label="Cancel", style=discord.ButtonStyle.secondary)
+
+        async def do_delete(inner):
+            ok = await self._delete(value)
+            if ok:
+                self.bot.context_cache.invalidate(("facts_block", self.guild_id))
+                await inner.response.edit_message(content="✅ انحذفت الذكرى المطلوبة.", embed=None, view=None)
+            else:
+                await inner.response.edit_message(content="⚠️ ما قدرت أحذفها. جرب لاحقًا.", embed=None, view=None)
+
+        async def do_cancel(inner):
+            await inner.response.edit_message(content="تمام، ما حذفت شي.", embed=None, view=None)
+
+        confirm.callback = do_delete
+        cancel.callback = do_cancel
+        view = discord.ui.View(timeout=60)
+        view.add_item(confirm)
+        view.add_item(cancel)
+        await interaction.response.edit_message(content="متأكد إنك بدك تحذفها؟", view=view)
+
+    async def _delete(self, value: str) -> bool:
+        kind, _, ref = (value or "").partition(":")
+        if kind == "fact" and ref:
+            return await self.bot.db.update_user_fact_status(
+                self.guild_id, self.user_id, ref, "retracted", reason="member_request",
+            )
+        if kind == "episode" and ref:
+            try:
+                episode_id = int(ref)
+            except (TypeError, ValueError):
+                return False
+            return await self.bot.db.delete_memory_episode_for_user(
+                self.guild_id, self.user_id, episode_id,
+            )
+        return False
+
+    async def build_embed(self) -> discord.Embed:
+        embed = discord.Embed(title="🧠 ذاكرة زعبور عنك", color=discord.Color.dark_gold())
+        facts = await self.bot.db.get_user_facts(self.guild_id, self.user_id, limit=10)
+        if facts:
+            lines = [
+                f"• **{f.get('fact_key')}**: {str(f.get('fact_value'))[:120]}"
+                for f in facts[:8]
+            ]
+            embed.add_field(name="My Facts", value="\n".join(lines)[:1000], inline=False)
+        episodes = await self.bot.db.get_user_memory_episodes(self.guild_id, self.user_id, limit=5)
+        if episodes:
+            lines = []
+            for episode in episodes[:5]:
+                stamp = episode.get("event_timestamp") or episode.get("created_at") or ""
+                date_text = stamp.strftime("%Y-%m-%d") if hasattr(stamp, "strftime") else str(stamp)[:10]
+                lines.append(f"• ({date_text}) {str(episode.get('summary', ''))[:160]}")
+            embed.add_field(name="My Memories", value="\n".join(lines)[:1000], inline=False)
+        profile = await self.bot._get_user_profile(self.guild_id, self.user_id)
+        interests = []
+        for key in ("games", "interests", "movie_preferences"):
+            interests.extend(str(x) for x in (profile.get(key) or [])[:5])
+        if interests:
+            embed.add_field(
+                name="My Interests",
+                value="، ".join(dict.fromkeys(interests))[:500], inline=False,
+            )
+        stamps = [f.get("updated_at") for f in facts if f.get("updated_at")]
+        stamps += [e.get("created_at") for e in episodes if e.get("created_at")]
+        last = max((s for s in stamps if s is not None), default=None)
+        if last is not None:
+            text = last.strftime("%Y-%m-%d %H:%M") if hasattr(last, "strftime") else str(last)[:16]
+            embed.add_field(name="Last Updated", value=text, inline=True)
+        if not embed.fields:
+            embed.description = "ما عندي شي محفوظ عنك بعد. لما نحكي أكثر، رح تتكون ذاكرة."
+        embed.set_footer(text="خاص فيك فقط • Ephemeral • تقدر تحذف أي ذكرى")
+        return embed
+
+
 @dataclass
 class DeepSearchSession:
     user_id: int
@@ -4212,6 +4349,7 @@ class ZaboorBot(commands.Bot):
         self.rag_manager = RAGManager(self)
         self.episodic_ledger = EpisodicMemoryLedger(self)
         self.context_cache = ContextCache(ttl_seconds=CONTEXT_CACHE_TTL_SECONDS)
+        self._card_renderer = None
         self.lifestyle_manager = LifestyleManager(self)
         self.proactive_manager = ProactiveManager(self)
         self._diary_task: Optional[asyncio.Task] = None
@@ -4633,6 +4771,170 @@ class ZaboorBot(commands.Bot):
         if profile["interaction_count"] > 5: summary_parts.append(f"عدد التفاعلات: {profile['interaction_count']}")
         profile["summary"] = " | ".join(summary_parts) if summary_parts else f"عضو في السيرفر. عدد التفاعلات: {profile['interaction_count']}."
         await self._save_user_profile(guild_id, user_id, profile)
+
+    async def _touch_relationship(self, guild_id: int, user_id: int, kind: str = "chat") -> Optional[dict]:
+        """Read and (at most once per 10 min) update the member's relationship state."""
+        if not self.db or self.db.pool is None:
+            return None
+        cache_key = ("relationship", guild_id, user_id)
+        state = self.context_cache.get(cache_key)
+        if state is None:
+            state = await self.db.get_relationship_state(guild_id, user_id)
+            if state is not None:
+                self.context_cache.set(cache_key, state)
+        now = datetime.now(timezone.utc)
+        if kind == "chat" and not should_update((state or {}).get("last_interaction_at"), now):
+            return state
+        updated = apply_event(state, kind, now)
+        updated["interaction_count"] = int((state or {}).get("interaction_count", 0)) + (1 if kind == "chat" else 0)
+        if kind == "episode":
+            updated["shared_experiences"] = int((state or {}).get("shared_experiences", 0)) + 1
+        if await self.db.save_relationship_state(guild_id, user_id, updated):
+            self.context_cache.invalidate(cache_key)
+            return updated
+        return state
+
+    def _get_card_renderer(self) -> Optional[CardRenderer]:
+        """Load the template renderer once; None when layout/template are absent."""
+        if self._card_renderer is not None:
+            return self._card_renderer
+        layout_path = BASE_DIR / RELATIONSHIP_CARD_LAYOUT
+        if not layout_path.is_file():
+            logger.info("[CARD] Layout file missing; using the text card")
+            return None
+        try:
+            layout = CardLayout.load(layout_path)
+            layout.template = RELATIONSHIP_CARD_TEMPLATE
+            self._card_renderer = CardRenderer(layout, BASE_DIR)
+        except Exception as e:
+            logger.error(f"[CARD] layout load failed: {type(e).__name__}")
+            return None
+        return self._card_renderer
+
+    async def _fetch_avatar_bytes(self, member) -> Optional[bytes]:
+        if member is None:
+            return None
+        avatar = getattr(member, "display_avatar", None) or getattr(member, "avatar", None)
+        url = getattr(avatar, "url", None)
+        if not url:
+            return None
+        try:
+            timeout = aiohttp.ClientTimeout(total=CARD_AVATAR_TIMEOUT)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(str(url)) as response:
+                    if response.status != 200:
+                        return None
+                    data = await response.read()
+                    return data if len(data) <= 4 * 1024 * 1024 else None
+        except Exception as e:
+            logger.warning(f"[CARD] avatar fetch failed: {type(e).__name__}")
+            return None
+
+    async def _build_relationship_card(self, guild_id: int, viewer_id: int, target_id: int):
+        """Return (layout data, text embed). Never includes another member's private data."""
+        guild = self.get_guild(guild_id)
+        member = guild.get_member(target_id) if guild else None
+        display = getattr(member, "display_name", None) or "عضو"
+        username = getattr(member, "name", None) or ""
+        profile = await self._get_user_profile(guild_id, target_id)
+        relationship = await self.db.get_relationship_state(guild_id, target_id) if self.db else None
+        is_self = viewer_id == target_id
+
+        if is_self:
+            facts = await self.db.get_user_facts(guild_id, target_id, limit=30) if self.db else []
+            episodes = await self.db.get_user_memory_episodes(guild_id, target_id, limit=5) if self.db else []
+            shared = []
+        else:
+            facts = await self.db.get_user_facts_for_viewer(guild_id, target_id, viewer_id, limit=30) if self.db else []
+            episodes = []
+            shared = await self.db.get_shared_memory_episodes(guild_id, viewer_id, target_id, limit=3) if self.db else []
+
+        days_known = None
+        stamp = profile.get("first_seen")
+        if isinstance(stamp, str):
+            try:
+                stamp = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+            except Exception:
+                stamp = None
+        if isinstance(stamp, datetime):
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            days_known = max(0, (datetime.now(timezone.utc) - stamp).days)
+
+        interaction_total = int(
+            (relationship or {}).get("interaction_count")
+            or profile.get("interaction_count")
+            or 0
+        )
+        label = relationship_label(relationship or {})
+
+        interests = []
+        for fact in facts:
+            if fact.get("fact_key") in ("favorite_games", "interests", "favorite_movies"):
+                interests.extend(
+                    part.strip() for part in str(fact.get("fact_value", "")).split(",") if part.strip()
+                )
+        if is_self:
+            for key in ("games", "interests", "movie_preferences"):
+                interests.extend(str(item) for item in (profile.get(key) or []))
+        interests = list(dict.fromkeys(interests))[:3]
+
+        latest = (episodes[0] if episodes else None) or (shared[0] if shared else None)
+        latest_text = str(latest.get("summary", ""))[:300] if latest else ""
+        latest_meta = ""
+        if latest:
+            latest_stamp = latest.get("event_timestamp") or latest.get("created_at")
+            if hasattr(latest_stamp, "strftime"):
+                latest_meta = latest_stamp.strftime("%Y-%m-%d")
+            elif latest_stamp:
+                latest_meta = str(latest_stamp)[:10]
+
+        days_text = f"{days_known} يوم" if days_known is not None else "غير معروف"
+        data: Dict[str, str] = {
+            "header": "ZA3BOUR AI // RELATIONSHIP CARD",
+            "badge1": "DISCORD MEMBER PROFILE",
+            "badge2": f"العلاقة: {label}",
+            "speech": "منيح أشوفك هون!" if is_self else f"أهلين {display}!",
+            "name": display,
+            "handle": f"@{username}" if username else "",
+            "tier": f"{label} • من {days_text}",
+            "online": f"{SERVER_NAME} • Discord",
+            "interactions": (
+                f"التفاعلات: {interaction_total}" if is_self
+                else f"المواقف المشتركة: {len(shared)}"
+            ),
+            "level": (
+                f"المواقف: {len(episodes)}" if is_self
+                else f"معلومات معلنة: {len(facts)}"
+            ),
+            "last_memory": (f"آخر موقف: {latest_text}" if latest_text else ""),
+            "memory_meta": latest_meta,
+            "interests": ("اهتمامات: " + "، ".join(interests)) if interests else "",
+            "interest_1": interests[0] if len(interests) > 0 else "",
+            "interest_2": interests[1] if len(interests) > 1 else "",
+            "interest_3": interests[2] if len(interests) > 2 else "",
+            "quote": "«كل محادثة بتترك ذكرى» — زعبور",
+        }
+
+        embed = discord.Embed(
+            title=f"🤝 بطاقة العلاقة — {display}", color=discord.Color.dark_gold()
+        )
+        embed.add_field(name="التعارف", value=label, inline=True)
+        embed.add_field(name="منذ", value=days_text, inline=True)
+        if is_self:
+            embed.add_field(name="التفاعلات", value=str(interaction_total), inline=True)
+            embed.add_field(name="الحقائق", value=str(len(facts)), inline=True)
+            embed.add_field(name="المواقف", value=str(len(episodes)), inline=True)
+        else:
+            embed.add_field(name="مواقف مشتركة", value=str(len(shared)), inline=True)
+            embed.add_field(name="معلومات معلنة", value=str(len(facts)), inline=True)
+        if latest_text:
+            embed.add_field(name="آخر موقف", value=latest_text[:1000], inline=False)
+        if interests:
+            embed.add_field(name="اهتمامات", value="، ".join(interests)[:1000], inline=False)
+        if not is_self:
+            embed.set_footer(text="تظهر فقط المعلومات المسموح بمشاركتها أو المواقف اللي شاركت فيها.")
+        return data, embed
 
     async def _get_user_summary_async(self, guild_id: int, user_id: int, max_chars: int = 500, viewer_id: int = None) -> str:
         profile = await self._get_user_profile(guild_id, user_id)
@@ -5209,6 +5511,21 @@ class ZaboorBot(commands.Bot):
                 scope="private", source="user_profiles",
             ))
 
+        if guild_id and self.db:
+            relationship_state = None
+            try:
+                relationship_state = await self._touch_relationship(guild_id, user_id_conv, "chat")
+            except Exception as e:
+                logger.error(f"[RELATIONSHIP] update failed: {type(e).__name__}")
+            if relationship_state:
+                relationship_text = build_relationship_context(relationship_state)
+                if relationship_text:
+                    sections.append(ContextSection(
+                        "relationship", relationship_text, kind="relationship",
+                        priority=58, relevance=0.7, reliability=0.6, importance=0.5,
+                        scope="private", source="relationship_state",
+                    ))
+
         # Budget from the real model profile, minus the static identity/rules
         # prompt that is always sent outside this dynamic block.
         static_prompt_tokens = (
@@ -5401,39 +5718,6 @@ class ZaboorBot(commands.Bot):
                     try: await message.channel.send(f"⚠️ {message.author.mention}، انتبه لألفاظك. تم تسجيل تحذير لك.", reference=message, mention_author=False)
                     except Exception: pass
 
-        # Enforce the daily quota before any vision/AI processing.
-        if self._image_attachments(message) and not self.ai_client.supports_vision():
-            # Do not consume the image quota for a model that cannot see images.
-            try:
-                await message.reply(
-                    "هالموديل اللي شغال عليه هلق ما بيعرف يشوف الصور 😅 "
-                    "ابعتلي وصف الصورة بالكلام وأنا بجاوبك."
-                )
-            except Exception:
-                pass
-            allowed_images = []
-        else:
-            allowed_images = await self._enforce_image_quota(message)
-
-        if allowed_images:
-            for att in allowed_images:
-                if att.content_type and att.content_type.startswith("image/"):
-                    try:
-                        async with aiohttp.ClientSession() as session:
-                            async with session.get(att.url) as resp:
-                                if resp.status == 200:
-                                    img_bytes = await resp.read()
-                                    vision_res = await self.ai_client.ask_vision(
-                                        system_prompt=self.get_system_prompt_with_mood(self.mood_manager.get_mood_label(), "", "", ""),
-                                        text=content or "حلل هذه الصورة",
-                                        image_bytes=img_bytes,
-                                        mime_type=att.content_type
-                                    )
-                                    if vision_res:
-                                        await message.reply(self._sanitize_response(vision_res, message.guild.id))
-                                        return
-                    except Exception as e: logger.error(f"Vision error: {e}")
-
         should_respond = False; reply_context = None; user_message = ""
         if RESPOND_TO_MENTIONS and self.user in message.mentions:
             should_respond = True; clean_content = re.sub(rf"<@!?{self.user.id}>", "", content).strip(); user_message = clean_content or "السلام عليكم"; reply_context = message
@@ -5445,15 +5729,52 @@ class ZaboorBot(commands.Bot):
             should_respond = True; user_message = content; reply_context = message
 
         if not should_respond:
-            guild_id = message.guild.id if message.guild else None
-            if guild_id is not None:
-                guild_config = self.config.get("guilds", {}).get(str(guild_id), {})
-                ai_chat_channel_id = guild_config.get("ai_chat_channel_id")
-                if ai_chat_channel_id is not None and message.channel.id == ai_chat_channel_id and not content.startswith('/'):
-                    should_respond = True; user_message = content; reply_context = message
+            guild_config = self.config.get("guilds", {}).get(str(message.guild.id), {})
+            ai_chat_channel_id = guild_config.get("ai_chat_channel_id")
+            if ai_chat_channel_id is not None and message.channel.id == ai_chat_channel_id and not content.startswith('/'):
+                should_respond = True; user_message = content; reply_context = message
 
-        if should_respond: self._reset_conversation_timer(message.channel.id)
-        if not should_respond: await self.process_commands(message); return
+        if not should_respond:
+            # Unprompted media must never reach vision, quota, memory or mood.
+            # Commands still work when they carry an attachment.
+            await self.process_commands(message)
+            return
+
+        # Vision runs only for a message actually directed at Za3bour.
+        if self._image_attachments(message):
+            if not self.ai_client.supports_vision():
+                # Do not consume the image quota for a model that cannot see images.
+                try:
+                    await message.reply(
+                        "هالموديل اللي شغال عليه هلق ما بيعرف يشوف الصور 😅 "
+                        "ابعتلي وصف الصورة بالكلام وأنا بجاوبك."
+                    )
+                except Exception:
+                    pass
+                allowed_images = []
+            else:
+                allowed_images = await self._enforce_image_quota(message)
+
+            if allowed_images:
+                for att in allowed_images:
+                    if att.content_type and att.content_type.startswith("image/"):
+                        try:
+                            async with aiohttp.ClientSession() as session:
+                                async with session.get(att.url) as resp:
+                                    if resp.status == 200:
+                                        img_bytes = await resp.read()
+                                        vision_res = await self.ai_client.ask_vision(
+                                            system_prompt=self.get_system_prompt_with_mood(self.mood_manager.get_mood_label(), "", "", ""),
+                                            text=content or "حلل هذه الصورة",
+                                            image_bytes=img_bytes,
+                                            mime_type=att.content_type
+                                        )
+                                        if vision_res:
+                                            await message.reply(self._sanitize_response(vision_res, message.guild.id))
+                                            return
+                        except Exception as e: logger.error(f"Vision error: {e}")
+
+        self._reset_conversation_timer(message.channel.id)
 
         cooldown_dict = self.user_cooldowns if (reply_context is not None and self.user in message.mentions) else self.ai_chat_cooldowns
         cooldown_time = USER_COOLDOWN if (reply_context is not None and self.user in message.mentions) else AI_CHAT_COOLDOWN
@@ -5912,6 +6233,52 @@ async def setup_slash_commands(bot: ZaboorBot):
         if not facts: await interaction.followup.send("📭 ما عندي حقائق محفوظة عنك بعد.", ephemeral=True); return
         embed = discord.Embed(title="🧠 ذاكرتك في زعبور", description="\n".join(f"• **{f['fact_key']}**: {f['fact_value']} _(ثقة {f['confidence']:.2f})_" for f in facts), color=discord.Color.teal())
         await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @tree.command(name="memory", description="اعرض ذكريات زعبور عنك وتحكم بها")
+    async def cmd_memory(interaction: discord.Interaction):
+        if not interaction.guild:
+            await interaction.response.send_message("هذا الأمر يعمل داخل السيرفر فقط.", ephemeral=True); return
+        if not bot.db or bot.db.pool is None:
+            await interaction.response.send_message("الذاكرة غير متاحة هلق.", ephemeral=True); return
+        view = MemoryView(bot, interaction.guild.id, interaction.user.id)
+        try:
+            embed = await view.build_embed()
+        except Exception as e:
+            logger.error(f"[MEMORY CMD] failed: {type(e).__name__}")
+            await interaction.response.send_message("صار عطل وأنا بجمع ذكرياتك. جرب بعد شوي.", ephemeral=True); return
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+
+    @tree.command(name="relationship", description="بطاقة العلاقة بينك وبين زعبور")
+    @app_commands.describe(member="عضو معيّن (اختياري)")
+    async def cmd_relationship(interaction: discord.Interaction, member: discord.Member = None):
+        if not interaction.guild:
+            await interaction.response.send_message("هذا الأمر يعمل داخل السيرفر فقط.", ephemeral=True); return
+        if not bot.db or bot.db.pool is None:
+            await interaction.response.send_message("الذاكرة غير متاحة هلق.", ephemeral=True); return
+        target = member or interaction.user
+        bot_id = bot.user.id if bot.user else 0
+        if getattr(target, "bot", False) and target.id != bot_id:
+            await interaction.response.send_message("ما عندي علاقة محفوظة مع بوت ثاني 😅", ephemeral=True); return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            data, embed = await bot._build_relationship_card(
+                interaction.guild.id, interaction.user.id, target.id
+            )
+        except Exception as e:
+            logger.error(f"[RELATIONSHIP CMD] data failed: {type(e).__name__}")
+            await interaction.followup.send("صار عطل وأنا بجمع البطاقة. جرب بعد شوي.", ephemeral=True); return
+        image_bytes = None
+        renderer = bot._get_card_renderer()
+        if renderer is not None:
+            avatar_bytes = await bot._fetch_avatar_bytes(target)
+            image_bytes = renderer.render(data, avatar_bytes)
+        if image_bytes:
+            await interaction.followup.send(
+                file=discord.File(io.BytesIO(image_bytes), filename="relationship.png"),
+                ephemeral=True,
+            )
+        else:
+            await interaction.followup.send(embed=embed, ephemeral=True)
 
     @tree.command(name="proactive", description="إدارة قنوات التفاعل الاستباقي")
     @app_commands.default_permissions(administrator=True)
