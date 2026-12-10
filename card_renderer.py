@@ -50,6 +50,23 @@ def hex_to_rgb(value: str, alpha: int = 255) -> Tuple[int, int, int, int]:
     return (r, g, b, alpha)
 
 
+# Characters the bundled Arabic font can actually draw. Emoji, mathematical
+# "fancy" letters and other unsupported symbols are removed instead of being
+# rendered as empty boxes.
+_ALLOWED_CARD_TEXT = re.compile(
+    r"[^A-Za-z0-9\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF"
+    r"\s.,:;!?()\[\]\"'«»—–•@%+\-_/]"
+)
+
+
+def sanitize_card_text(text: str) -> str:
+    """Drop characters that would render as tofu, and Discord mentions."""
+    value = str(text or "")
+    value = re.sub(r"<@!?\d+>", "", value)
+    value = _ALLOWED_CARD_TEXT.sub("", value)
+    return re.sub(r"\s+", " ", value).strip()
+
+
 @dataclass(frozen=True)
 class CardField:
     name: str
@@ -236,6 +253,7 @@ class CardRenderer:
         config = self.layout.avatar
         if not config:
             return
+        label = sanitize_card_text(label)
         width, height = canvas.size
         box = config.get("box") or [0.05, 0.2, 0.25, 0.5]
         x0, y0, x1, y1 = (
@@ -294,7 +312,9 @@ class CardRenderer:
             value = data.get(name)
             if value is None or str(value).strip() == "":
                 continue  # never render placeholder values
-            text = str(value).strip()
+            text = sanitize_card_text(str(value))
+            if not text:
+                continue
             if field.uppercase:
                 text = text.upper()
             shaped = self._shape(text)

@@ -62,7 +62,7 @@ from context_core import (
 from relationship_core import (
     apply_event, build_relationship_context, relationship_label, should_update,
 )
-from card_renderer import CardLayout, CardRenderer
+from card_renderer import CardLayout, CardRenderer, sanitize_card_text
 
 import discord
 from discord import app_commands
@@ -4814,8 +4814,12 @@ class ZaboorBot(commands.Bot):
     async def _fetch_avatar_bytes(self, member) -> Optional[bytes]:
         if member is None:
             return None
-        avatar = getattr(member, "display_avatar", None) or getattr(member, "avatar", None)
-        url = getattr(avatar, "url", None)
+        # Only a custom avatar: the default Discord silhouette looks worse
+        # than the initial-letter fallback drawn by the renderer.
+        custom = getattr(member, "guild_avatar", None) or getattr(member, "avatar", None)
+        if custom is None:
+            return None
+        url = getattr(custom, "url", None)
         if not url:
             return None
         try:
@@ -4829,6 +4833,19 @@ class ZaboorBot(commands.Bot):
         except Exception as e:
             logger.warning(f"[CARD] avatar fetch failed: {type(e).__name__}")
             return None
+
+    @staticmethod
+    def _interest_chips(profile: dict, facts: list) -> list:
+        """Short, honest chips for the template's three pill slots."""
+        keys = " ".join(str(f.get("fact_key", "")) for f in (facts or [])).lower()
+        chips = []
+        if (profile or {}).get("games") or "game" in keys:
+            chips.append("ألعاب")
+        if (profile or {}).get("movie_preferences") or "movie" in keys:
+            chips.append("أفلام")
+        if (profile or {}).get("interests") or "interest" in keys:
+            chips.append("اهتمامات")
+        return chips[:3]
 
     async def _build_relationship_card(self, guild_id: int, viewer_id: int, target_id: int):
         """Return (layout data, text embed). Never includes another member's private data."""
@@ -4890,13 +4907,16 @@ class ZaboorBot(commands.Bot):
                 latest_meta = str(latest_stamp)[:10]
 
         days_text = f"{days_known} يوم" if days_known is not None else "غير معروف"
+        card_name = sanitize_card_text(display) or sanitize_card_text(username) or "عضو"
+        safe_username = sanitize_card_text(username)
+        chips = self._interest_chips(profile, facts)
         data: Dict[str, str] = {
             "header": "ZA3BOUR AI // RELATIONSHIP CARD",
             "badge1": "DISCORD MEMBER PROFILE",
             "badge2": f"العلاقة: {label}",
-            "speech": "منيح أشوفك هون!" if is_self else f"أهلين {display}!",
-            "name": display,
-            "handle": f"@{username}" if username else "",
+            "speech": "منيح أشوفك هون!" if is_self else f"أهلين {card_name}!",
+            "name": card_name,
+            "handle": f"@{safe_username}" if safe_username else "",
             "tier": label,
             "days": (
                 f"منعرف بعض من {days_text}" if days_known is not None
@@ -4910,12 +4930,13 @@ class ZaboorBot(commands.Bot):
                 f"المواقف: {len(episodes)}" if is_self
                 else f"معلومات معلنة: {len(facts)}"
             ),
-            "last_memory": (f"آخر موقف: {latest_text}" if latest_text else ""),
+            "last_memory_label": "آخر موقف" if latest_text else "",
+            "last_memory": latest_text,
             "memory_meta": latest_meta,
             "interests": ("اهتمامات: " + "، ".join(interests)) if interests else "",
-            "interest_1": interests[0] if len(interests) > 0 else "",
-            "interest_2": interests[1] if len(interests) > 1 else "",
-            "interest_3": interests[2] if len(interests) > 2 else "",
+            "interest_1": chips[0] if len(chips) > 0 else "",
+            "interest_2": chips[1] if len(chips) > 1 else "",
+            "interest_3": chips[2] if len(chips) > 2 else "",
             "quote": "«كل محادثة بتترك ذكرى» — زعبور",
         }
 
@@ -6274,7 +6295,7 @@ async def setup_slash_commands(bot: ZaboorBot):
         renderer = bot._get_card_renderer()
         if renderer is not None:
             avatar_bytes = await bot._fetch_avatar_bytes(target)
-            image_bytes = renderer.render(data, avatar_bytes, avatar_label=target.display_name)
+            image_bytes = renderer.render(data, avatar_bytes, avatar_label=card_name)
         if image_bytes:
             await interaction.followup.send(
                 file=discord.File(io.BytesIO(image_bytes), filename="relationship.png"),
