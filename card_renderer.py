@@ -22,12 +22,20 @@ from PIL import Image, ImageDraw, ImageFont, features
 
 _ARABIC_RANGE = re.compile(r"[\u0600-\u06ff]")
 _DEFAULT_FONT_CANDIDATES = (
+    "assets/IBM_Plex_Sans_Arabic/IBMPlexSansArabic-Regular.ttf",
     "fonts/Cairo-Regular.ttf",
     "fonts/NotoNaskhArabic-Regular.ttf",
     "C:/Windows/Fonts/tahoma.ttf",
     "C:/Windows/Fonts/arial.ttf",
     "/usr/share/fonts/truetype/noto/NotoNaskhArabic-Regular.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+)
+_DEFAULT_BOLD_FONT_CANDIDATES = (
+    "assets/IBM_Plex_Sans_Arabic/IBMPlexSansArabic-Bold.ttf",
+    "assets/IBM_Plex_Sans_Arabic/IBMPlexSansArabic-SemiBold.ttf",
+    "fonts/Cairo-Bold.ttf",
+    "C:/Windows/Fonts/tahomabd.ttf",
+    "C:/Windows/Fonts/arialbd.ttf",
 )
 
 
@@ -53,6 +61,7 @@ class CardField:
     max_lines: int = 2
     uppercase: bool = False
     shadow: bool = True
+    weight: str = "regular"  # regular | bold
 
     @staticmethod
     def from_dict(name: str, data: dict) -> "CardField":
@@ -67,6 +76,7 @@ class CardField:
             max_lines=int(data.get("max_lines", 2)),
             uppercase=bool(data.get("uppercase", False)),
             shadow=bool(data.get("shadow", True)),
+            weight=str(data.get("weight", "regular")),
         )
 
 
@@ -99,17 +109,21 @@ class CardRenderer:
     """Template filler with auto-fit text and an optional circular avatar."""
 
     def __init__(self, layout: CardLayout, base_dir: Path,
-                 font_path: Optional[str] = None):
+                 font_path: Optional[str] = None,
+                 bold_font_path: Optional[str] = None):
         self.layout = layout
         self.base_dir = Path(base_dir)
-        self.font_path = self._resolve_font(font_path)
+        self.font_paths = {
+            "regular": self._resolve_font(font_path, _DEFAULT_FONT_CANDIDATES),
+            "bold": self._resolve_font(bold_font_path, _DEFAULT_BOLD_FONT_CANDIDATES),
+        }
         self.has_raqm = bool(features.check("raqm"))
-        self._font_cache: Dict[int, ImageFont.FreeTypeFont] = {}
+        self._font_cache: Dict[tuple, ImageFont.FreeTypeFont] = {}
         self._template_cache: Optional[Image.Image] = None
 
-    def _resolve_font(self, explicit: Optional[str]) -> Optional[str]:
-        candidates = [explicit, os.getenv("CARD_FONT_PATH")] + list(_DEFAULT_FONT_CANDIDATES)
-        for candidate in candidates:
+    def _resolve_font(self, explicit: Optional[str], candidates) -> Optional[str]:
+        paths = [explicit, os.getenv("CARD_FONT_PATH")] + list(candidates)
+        for candidate in paths:
             if not candidate:
                 continue
             path = Path(candidate)
@@ -119,15 +133,18 @@ class CardRenderer:
                 return str(path)
         return None
 
-    def _font(self, size: int) -> ImageFont.ImageFont:
+    def _font(self, size: int, weight: str = "regular") -> ImageFont.ImageFont:
         size = max(8, int(size))
-        if size in self._font_cache:
-            return self._font_cache[size]
-        if self.font_path:
-            font = ImageFont.truetype(self.font_path, size)
+        weight = weight if weight in self.font_paths else "regular"
+        key = (size, weight)
+        if key in self._font_cache:
+            return self._font_cache[key]
+        path = self.font_paths.get(weight) or self.font_paths.get("regular")
+        if path:
+            font = ImageFont.truetype(path, size)
         else:
             font = ImageFont.load_default()
-        self._font_cache[size] = font
+        self._font_cache[key] = font
         return font
 
     def can_shape_arabic(self) -> bool:
@@ -183,14 +200,14 @@ class CardRenderer:
              field: CardField, width: int, height: int):
         """Largest font size that fits, with ellipsis as the last resort."""
         for size in range(field.size, field.min_size - 1, -2):
-            font = self._font(size)
+            font = self._font(size, field.weight)
             lines = self._wrap(draw, text, font, width)
             if len(lines) > field.max_lines:
                 continue
             heights = [draw.textbbox((0, 0), line, font=font)[3] for line in lines]
             if sum(heights) + 4 * max(0, len(lines) - 1) <= height:
                 return font, lines
-        font = self._font(field.min_size)
+        font = self._font(field.min_size, field.weight)
         lines = self._wrap(draw, text, font, width)[: field.max_lines]
         if lines:
             last = lines[-1]
@@ -214,9 +231,10 @@ class CardRenderer:
         self._template_cache = image
         return image
 
-    def _paste_avatar(self, canvas: Image.Image, avatar_bytes: Optional[bytes]) -> None:
+    def _paste_avatar(self, canvas: Image.Image, avatar_bytes: Optional[bytes],
+                      label: str = "") -> None:
         config = self.layout.avatar
-        if not config or not avatar_bytes:
+        if not config:
             return
         width, height = canvas.size
         box = config.get("box") or [0.05, 0.2, 0.25, 0.5]
@@ -225,9 +243,34 @@ class CardRenderer:
             int(box[2] * width), int(box[3] * height),
         )
         size = max(8, min(x1 - x0, y1 - y0))
-        try:
-            avatar = Image.open(io.BytesIO(avatar_bytes)).convert("RGBA")
-        except Exception:
+        avatar = None
+        if avatar_bytes:
+            try:
+                avatar = Image.open(io.BytesIO(avatar_bytes)).convert("RGBA")
+            except Exception:
+                avatar = None
+        if avatar is None:
+            if not label or not str(label).strip():
+                return
+            # Fallback: a dark disc with the member's initial.
+            scale = 4
+            disc = Image.new("RGBA", (size * scale, size * scale), (0, 0, 0, 0))
+            painter = ImageDraw.Draw(disc)
+            painter.ellipse((0, 0, size * scale - 1, size * scale - 1), fill=(40, 20, 28, 255))
+            font = self._font(int(size * 0.40), "bold")
+            letter = str(label).strip()[:1]
+            bbox = painter.textbbox((0, 0), letter, font=font)
+            painter.text(
+                ((size * scale - (bbox[2] - bbox[0])) / 2 - bbox[0],
+                 (size * scale - (bbox[3] - bbox[1])) / 2 - bbox[1]),
+                letter, font=font, fill=(242, 217, 160, 255),
+            )
+            disc = disc.resize((size, size), Image.LANCZOS)
+            canvas.paste(
+                disc,
+                (x0 + ((x1 - x0) - size) // 2, y0 + ((y1 - y0) - size) // 2),
+                disc.split()[3],
+            )
             return
         avatar = avatar.resize((size, size), Image.LANCZOS)
         mask = Image.new("L", (size * 4, size * 4), 0)
@@ -236,7 +279,8 @@ class CardRenderer:
         canvas.paste(avatar, (x0 + ((x1 - x0) - size) // 2, y0 + ((y1 - y0) - size) // 2), mask)
 
     def render(self, data: Dict[str, str],
-               avatar_bytes: Optional[bytes] = None) -> Optional[bytes]:
+               avatar_bytes: Optional[bytes] = None,
+               avatar_label: str = "") -> Optional[bytes]:
         """Return PNG bytes, or None when the template/font cannot render."""
         template = self._template()
         if template is None:
@@ -244,7 +288,7 @@ class CardRenderer:
         canvas = template.copy()
         draw = ImageDraw.Draw(canvas)
         width, height = canvas.size
-        self._paste_avatar(canvas, avatar_bytes)
+        self._paste_avatar(canvas, avatar_bytes, avatar_label)
 
         for name, field in self.layout.fields.items():
             value = data.get(name)
@@ -263,7 +307,7 @@ class CardRenderer:
             box_width, box_height = max(1, x1 - x0), max(1, y1 - y0)
             font, lines = self._fit(draw, shaped, field, box_width, box_height)
             line_height = draw.textbbox((0, 0), "أجر", font=font)[3] + 4
-            cursor_y = y0
+            cursor_y = y0 + max(0, (box_height - line_height * len(lines)) // 2)
             for line in lines:
                 line_width = draw.textbbox((0, 0), line, font=font)[2]
                 if field.align == "right":
