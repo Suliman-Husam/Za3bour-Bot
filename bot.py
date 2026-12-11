@@ -190,7 +190,7 @@ EPISODIC_RETRIEVAL_LIMIT = max(1, int(os.getenv("EPISODIC_RETRIEVAL_LIMIT", "3")
 EPISODIC_MAX_DISTANCE = float(os.getenv("EPISODIC_MAX_DISTANCE", "0.60"))
 
 # Relationship card image (optional: text card is the fallback)
-RELATIONSHIP_CARD_TEMPLATE = os.getenv("RELATIONSHIP_CARD_TEMPLATE", "cards/relationship_card.jpeg").strip()
+RELATIONSHIP_CARD_TEMPLATE = os.getenv("RELATIONSHIP_CARD_TEMPLATE", "cards/relationship_card.webp").strip()
 RELATIONSHIP_CARD_LAYOUT = os.getenv("RELATIONSHIP_CARD_LAYOUT", "cards/relationship_card.json").strip()
 CARD_AVATAR_TIMEOUT = max(1.0, float(os.getenv("CARD_AVATAR_TIMEOUT", "5")))
 
@@ -4911,30 +4911,22 @@ class ZaboorBot(commands.Bot):
         safe_username = sanitize_card_text(username)
         chips = self._interest_chips(profile, facts)
         data: Dict[str, str] = {
-            "header": "ZA3BOUR AI // RELATIONSHIP CARD",
-            "badge1": "DISCORD MEMBER PROFILE",
-            "badge2": f"العلاقة: {label}",
-            "speech": "منيح أشوفك هون!" if is_self else f"أهلين {card_name}!",
+            "header": "ZA3BOUR AI • RELATIONSHIP PROFILE",
             "name": card_name,
             "handle": f"@{safe_username}" if safe_username else "",
             "tier": label,
-            "days": (
-                f"منعرف بعض من {days_text}" if days_known is not None
-                else "مدة التعارف غير معروفة"
+            "level": (
+                f"منذ {days_text} • {label}" if days_known is not None else label
             ),
-            "level_detail": label,
             "interactions_label": "التفاعلات" if is_self else "مواقف مشتركة",
             "interactions": str(interaction_total) if is_self else str(len(shared)),
-            "level_label": "المواقف" if is_self else "معلومات معلنة",
-            "level": str(len(episodes)) if is_self else str(len(facts)),
-            "last_memory_label": "آخر موقف" if latest_text else "",
-            "last_memory": latest_text,
-            "memory_meta": latest_meta,
+            "interactions_unit": "تفاعل" if is_self else "موقف",
             "interests_label": "الاهتمامات" if interests else "",
-            "interests": "، ".join(interests),
             "interest_1": chips[0] if len(chips) > 0 else "",
             "interest_2": chips[1] if len(chips) > 1 else "",
             "interest_3": chips[2] if len(chips) > 2 else "",
+            "last_memory_label": "آخر موقف" if latest_text else "",
+            "last_memory": latest_text,
             "quote": "«كل محادثة بتترك ذكرى» — زعبور",
         }
 
