@@ -936,7 +936,8 @@ class RelationshipCardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(counts.get("الحقائق"), "1")
         self.assertEqual(counts.get("المواقف"), "1")
         self.assertEqual(data["interactions_label"], "التفاعلات")
-        self.assertEqual(data["level_label"], "المواقف")
+        self.assertEqual(data["interactions_unit"], "تفاعل")
+        self.assertTrue(data["level"])
 
     async def test_relationship_command_is_self_only_and_renders(self):
         db = FakeDB()
