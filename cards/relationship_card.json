@@ -1,21 +1,36 @@
 {
-  "template": "cards/relationship_card.webp",
-  "avatar": {"box": [0.1295, 0.2950, 0.2515, 0.5120], "shape": "circle"},
+  "template": "cards/relationship_card.png",
+  "avatar": {"box": [0.5637, 0.1302, 0.8090, 0.3116], "shape": "circle"},
+  "backdrops": [
+    {"box": [0.500, 0.318, 0.930, 0.402], "fill": "#1A0D12", "alpha": 150, "radius": 22},
+    {"box": [0.040, 0.528, 0.960, 0.578], "fill": "#1A0D12", "alpha": 110, "radius": 16}
+  ],
+  "bars": {
+    "relationship_progress": {
+      "box": [0.3600, 0.6480, 0.8750, 0.6710],
+      "track_color": "#3A2328",
+      "fill_color": "#E8A45C"
+    }
+  },
   "fields": {
-    "header":             {"box": [0.220, 0.075, 0.780, 0.130], "size": 30, "min_size": 14, "color": "#FEEDE4", "align": "center", "max_lines": 1, "weight": "bold"},
-    "name":               {"box": [0.090, 0.550, 0.290, 0.610], "size": 38, "min_size": 16, "color": "#FEEDE6", "align": "center", "max_lines": 1, "weight": "bold"},
-    "handle":             {"box": [0.130, 0.615, 0.250, 0.648], "size": 21, "min_size": 10, "color": "#D1B19C", "align": "center", "max_lines": 1},
-    "tier":               {"box": [0.115, 0.688, 0.265, 0.718], "size": 15, "min_size": 8,  "color": "#DBBD9A", "align": "center", "max_lines": 1},
-    "level":              {"box": [0.120, 0.760, 0.265, 0.788], "size": 13, "min_size": 8,  "color": "#BFA8A9", "align": "center", "max_lines": 1},
-    "interactions_label": {"box": [0.370, 0.278, 0.632, 0.312], "size": 25, "min_size": 11, "color": "#DABC9D", "align": "right",  "max_lines": 1, "weight": "bold"},
-    "interactions":       {"box": [0.370, 0.335, 0.632, 0.400], "size": 45, "min_size": 16, "color": "#FEEFE7", "align": "right",  "max_lines": 1, "weight": "bold"},
-    "interactions_unit":  {"box": [0.370, 0.400, 0.632, 0.428], "size": 16, "min_size": 9,  "color": "#C2ACAB", "align": "right",  "max_lines": 1},
-    "interests_label":    {"box": [0.370, 0.500, 0.632, 0.530], "size": 24, "min_size": 11, "color": "#DFC3A3", "align": "right",  "max_lines": 1, "weight": "bold"},
-    "interest_1":         {"box": [0.381, 0.557, 0.444, 0.595], "size": 18, "min_size": 8,  "color": "#FAEAE6", "align": "center", "max_lines": 1},
-    "interest_2":         {"box": [0.456, 0.557, 0.522, 0.595], "size": 18, "min_size": 8,  "color": "#FAEAE6", "align": "center", "max_lines": 1},
-    "interest_3":         {"box": [0.540, 0.557, 0.586, 0.595], "size": 18, "min_size": 8,  "color": "#FAEAE6", "align": "center", "max_lines": 1},
-    "last_memory_label":  {"box": [0.370, 0.675, 0.632, 0.705], "size": 14, "min_size": 9,  "color": "#E4C49B", "align": "right",  "max_lines": 1, "weight": "bold"},
-    "last_memory":        {"box": [0.370, 0.728, 0.632, 0.795], "size": 14, "min_size": 9,  "color": "#FEF1ED", "align": "right",  "max_lines": 3},
-    "quote":              {"box": [0.330, 0.925, 0.670, 0.955], "size": 13, "min_size": 9,  "color": "#B79C9D", "align": "center", "max_lines": 1}
+    "header":         {"box": [0.300, 0.035, 0.700, 0.065], "size": 26, "min_size": 12, "color": "#F8DEB7", "align": "center", "max_lines": 1, "weight": "bold"},
+    "name":           {"box": [0.520, 0.330, 0.900, 0.375], "size": 36, "min_size": 14, "color": "#F3D4B7", "align": "right",  "max_lines": 1, "weight": "bold"},
+    "handle":         {"box": [0.520, 0.378, 0.870, 0.400], "size": 18, "min_size": 8,  "color": "#FDF9EA", "align": "right",  "max_lines": 1},
+    "companion":      {"box": [0.545, 0.415, 0.860, 0.443], "size": 12, "min_size": 7,  "color": "#F4D3BC", "align": "center", "max_lines": 1},
+    "tab1_label":     {"box": [0.070, 0.535, 0.310, 0.550], "size": 13, "min_size": 7,  "color": "#D7C3B3", "align": "center", "max_lines": 1, "weight": "bold"},
+    "tab1_value":     {"box": [0.070, 0.553, 0.310, 0.574], "size": 15, "min_size": 8,  "color": "#FDFBF3", "align": "center", "max_lines": 1},
+    "tab2_label":     {"box": [0.365, 0.535, 0.600, 0.550], "size": 13, "min_size": 7,  "color": "#D7C3B3", "align": "center", "max_lines": 1, "weight": "bold"},
+    "tab2_value":     {"box": [0.365, 0.553, 0.600, 0.574], "size": 15, "min_size": 8,  "color": "#FDFBF3", "align": "center", "max_lines": 1},
+    "tab3_label":     {"box": [0.680, 0.535, 0.910, 0.550], "size": 13, "min_size": 7,  "color": "#D7C3B3", "align": "center", "max_lines": 1, "weight": "bold"},
+    "tab3_value":     {"box": [0.680, 0.553, 0.910, 0.574], "size": 15, "min_size": 8,  "color": "#FDFBF3", "align": "center", "max_lines": 1},
+    "level":          {"box": [0.300, 0.595, 0.880, 0.630], "size": 20, "min_size": 9,  "color": "#D7C0A1", "align": "right",  "max_lines": 1, "weight": "bold"},
+    "interests_zero": {"box": [0.300, 0.745, 0.700, 0.780], "size": 22, "min_size": 10, "color": "#C5AA9B", "align": "center", "max_lines": 1, "weight": "bold"},
+    "interest_1":     {"box": [0.140, 0.747, 0.320, 0.778], "size": 13, "min_size": 7,  "color": "#C5AA9B", "align": "center", "max_lines": 1},
+    "interest_2":     {"box": [0.420, 0.747, 0.610, 0.778], "size": 13, "min_size": 7,  "color": "#C5AA9B", "align": "center", "max_lines": 1},
+    "interest_3":     {"box": [0.710, 0.747, 0.880, 0.778], "size": 13, "min_size": 7,  "color": "#C5AA9B", "align": "center", "max_lines": 1},
+    "last_memory_label": {"box": [0.350, 0.822, 0.880, 0.846], "size": 16, "min_size": 8, "color": "#F9E3C3", "align": "right",  "max_lines": 1, "weight": "bold"},
+    "last_memory":    {"box": [0.350, 0.850, 0.880, 0.882], "size": 14, "min_size": 8,  "color": "#F9E3C3", "align": "right",  "max_lines": 2},
+    "quote":          {"box": [0.100, 0.905, 0.900, 0.925], "size": 16, "min_size": 8,  "color": "#FAF2E2", "align": "center", "max_lines": 1},
+    "quote_by":       {"box": [0.100, 0.928, 0.900, 0.945], "size": 13, "min_size": 7,  "color": "#FCDFB7", "align": "center", "max_lines": 1}
   }
 }

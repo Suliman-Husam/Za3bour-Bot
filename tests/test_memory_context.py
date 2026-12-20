@@ -112,5 +112,23 @@ class RelationshipCoreTests(unittest.TestCase):
         self.assertNotIn("0.6", text)
 
 
+    def test_level_needs_more_than_message_count(self):
+        low = rc.relationship_level({"familiarity": 0.1}, introductions=500, episodes=0, days_known=0)
+        high = rc.relationship_level({"familiarity": 0.9}, introductions=10, episodes=10, days_known=90)
+        self.assertLess(low["score"], high["score"])
+        self.assertGreaterEqual(low["level"], 1)
+        self.assertLessEqual(high["progress"], 1.0)
+        self.assertEqual(low["name"], rc.LEVEL_NAMES[low["index"]])
+
+    def test_relative_time(self):
+        now = datetime.now(timezone.utc)
+        self.assertEqual(rc.relative_time(now, now), "just now")
+        self.assertEqual(rc.relative_time(now - timedelta(minutes=5), now), "5m ago")
+        self.assertEqual(rc.relative_time(now - timedelta(hours=2), now), "2h ago")
+        self.assertEqual(rc.relative_time(now - timedelta(days=1), now), "yesterday")
+        self.assertEqual(rc.relative_time(now - timedelta(days=3), now), "3d ago")
+        self.assertEqual(rc.relative_time(None, now), "unknown")
+
+
 if __name__ == "__main__":
     unittest.main()
