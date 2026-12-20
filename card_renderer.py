@@ -22,8 +22,8 @@ from PIL import Image, ImageDraw, ImageFont, features
 
 _ARABIC_RANGE = re.compile(r"[\u0600-\u06ff]")
 _DEFAULT_FONT_CANDIDATES = (
-    "assets/Amiri/Amiri-Regular.ttf",
     "assets/IBM_Plex_Sans_Arabic/IBMPlexSansArabic-Regular.ttf",
+    "assets/Amiri/Amiri-Regular.ttf",
     "fonts/Cairo-Regular.ttf",
     "fonts/NotoNaskhArabic-Regular.ttf",
     "C:/Windows/Fonts/tahoma.ttf",
@@ -32,9 +32,9 @@ _DEFAULT_FONT_CANDIDATES = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 )
 _DEFAULT_BOLD_FONT_CANDIDATES = (
-    "assets/Amiri/Amiri-Bold.ttf",
     "assets/IBM_Plex_Sans_Arabic/IBMPlexSansArabic-Bold.ttf",
     "assets/IBM_Plex_Sans_Arabic/IBMPlexSansArabic-SemiBold.ttf",
+    "assets/Amiri/Amiri-Bold.ttf",
     "fonts/Cairo-Bold.ttf",
     "C:/Windows/Fonts/tahomabd.ttf",
     "C:/Windows/Fonts/arialbd.ttf",
