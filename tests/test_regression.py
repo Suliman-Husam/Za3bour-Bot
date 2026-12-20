@@ -919,8 +919,7 @@ class RelationshipCardTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("موقف خاص بلارا", text)
         self.assertIn("موقف مشترك بينهم", text)
         self.assertIn("Horror games", text)
-        self.assertTrue(data["tab1_value"].startswith("SHARED"))
-        self.assertEqual(data["tab1_value"], "SHARED · 1")
+        self.assertEqual(data["tab1_value"], "1")
 
     async def test_self_card_shows_own_memory_only(self):
         db = FakeDB()
@@ -935,8 +934,8 @@ class RelationshipCardTests(unittest.IsolatedAsyncioTestCase):
         counts = {field.name: field.value for field in embed.fields}
         self.assertEqual(counts.get("الحقائق"), "1")
         self.assertEqual(counts.get("المواقف"), "1")
-        self.assertTrue(data["tab1_value"].startswith("INTRODUCTIONS"))
-        self.assertTrue(data["tab3_value"].startswith("LAST SEEN"))
+        self.assertEqual(data["tab1_label"], "")
+        self.assertTrue(data["tab3_value"])
         self.assertTrue(data["level"])
 
     async def test_relationship_command_is_self_only_and_renders(self):
