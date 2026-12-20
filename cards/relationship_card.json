@@ -9,14 +9,15 @@
     "relationship_progress": {
       "box": [0.3600, 0.6120, 0.8750, 0.6510],
       "track_color": "#4A2A2E",
-      "fill_color": "#E8A45C"
+      "fill_color": "#B23A3A",
+      "fill_color_end": "#F0B45A"
     }
   },
   "fields": {
     "header":         {"box": [0.300, 0.030, 0.700, 0.075], "size": 30, "min_size": 12, "color": "#F8DEB7", "align": "center", "max_lines": 1, "weight": "bold"},
     "name":           {"box": [0.500, 0.322, 0.900, 0.375], "size": 30, "min_size": 13, "color": "#F3D4B7", "align": "right",  "max_lines": 1, "weight": "bold"},
     "handle":         {"box": [0.520, 0.376, 0.880, 0.403], "size": 17, "min_size": 8,  "color": "#FDF9EA", "align": "right",  "max_lines": 1},
-    "companion":      {"box": [0.545, 0.418, 0.860, 0.442], "size": 14, "min_size": 7,  "color": "#F4D3BC", "align": "center", "max_lines": 1},
+    "companion":      {"box": [0.545, 0.418, 0.850, 0.442], "size": 14, "min_size": 7,  "color": "#F4D3BC", "align": "center", "max_lines": 1},
     "tab1_label":     {"box": [0.055, 0.500, 0.325, 0.514], "size": 10, "min_size": 6,  "color": "#D7C3B3", "align": "center", "max_lines": 1, "weight": "bold"},
     "tab1_value":     {"box": [0.055, 0.514, 0.325, 0.529], "size": 12, "min_size": 7,  "color": "#FDFBF3", "align": "center", "max_lines": 1},
     "tab2_label":     {"box": [0.355, 0.500, 0.620, 0.514], "size": 10, "min_size": 6,  "color": "#D7C3B3", "align": "center", "max_lines": 1, "weight": "bold"},

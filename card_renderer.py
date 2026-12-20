@@ -105,6 +105,7 @@ class CardBar:
     box: Tuple[float, float, float, float]
     track_color: str = "#3A2328"
     fill_color: str = "#E8A45C"
+    fill_color_end: Optional[str] = None
     radius: Optional[int] = None
 
     @staticmethod
@@ -115,6 +116,7 @@ class CardBar:
             box=tuple(float(v) for v in box[:4]),
             track_color=str(data.get("track_color", "#3A2328")),
             fill_color=str(data.get("fill_color", "#E8A45C")),
+            fill_color_end=data.get("fill_color_end"),
             radius=data.get("radius"),
         )
 
@@ -436,10 +438,25 @@ class CardRenderer:
             )
             filled = int((x1 - x0) * ratio)
             if filled > 0:
-                draw.rounded_rectangle(
-                    (x0, y0, x0 + max(filled, min(radius * 2, x1 - x0)), y1),
-                    radius=radius, fill=hex_to_rgb(bar.fill_color),
+                fill_width = max(filled, min(radius * 2, x1 - x0))
+                start = hex_to_rgb(bar.fill_color)
+                end = hex_to_rgb(bar.fill_color_end or bar.fill_color)
+                gradient = Image.new("RGBA", (fill_width, y1 - y0), (0, 0, 0, 0))
+                gradient_draw = ImageDraw.Draw(gradient)
+                for gx in range(fill_width):
+                    t = gx / max(1, fill_width - 1)
+                    color = (
+                        int(start[0] + (end[0] - start[0]) * t),
+                        int(start[1] + (end[1] - start[1]) * t),
+                        int(start[2] + (end[2] - start[2]) * t),
+                        255,
+                    )
+                    gradient_draw.line((gx, 0, gx, y1 - y0), fill=color)
+                mask = Image.new("L", (fill_width, y1 - y0), 0)
+                ImageDraw.Draw(mask).rounded_rectangle(
+                    (0, 0, fill_width - 1, y1 - y0 - 1), radius=radius, fill=255
                 )
+                canvas.paste(gradient, (x0, y0), mask)
 
         output = io.BytesIO()
         canvas.convert("RGB").save(output, format="PNG", optimize=True)
