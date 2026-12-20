@@ -5017,12 +5017,18 @@ class ZaboorBot(commands.Bot):
             "name": card_name,
             "handle": f"@{safe_username}" if safe_username else "",
             "companion": "ZA3BOUR'S COMPANION",
-            "tab1_label": "INTRODUCTIONS" if is_self else "SHARED MEMORIES",
-            "tab1_value": str(introductions_total) if is_self else str(len(shared)),
-            "tab2_label": "CONVERSATIONS",
-            "tab2_value": (f"{len(episodes)} محادثات" if is_self else f"{len(shared)} مشتركة"),
-            "tab3_label": "LAST SEEN",
-            "tab3_value": last_seen,
+            "tab1_label": "",
+            "tab1_value": (
+                f"INTRODUCTIONS · {introductions_total}" if is_self
+                else f"SHARED · {len(shared)}"
+            ),
+            "tab2_label": "",
+            "tab2_value": (
+                f"CONVERSATIONS · {len(episodes)}" if is_self
+                else f"SHARED · {len(shared)}"
+            ),
+            "tab3_label": "",
+            "tab3_value": f"LAST SEEN · {last_seen}",
             "level": (
                 f"RELATIONSHIP LEVEL · {level_info['name']} · "
                 f"{int(level_info['progress'] * 100)}%"
