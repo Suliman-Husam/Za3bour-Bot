@@ -81,6 +81,7 @@ class CardField:
     uppercase: bool = False
     shadow: bool = True
     weight: str = "regular"  # regular | bold
+    stroke_width: int = 0
 
     @staticmethod
     def from_dict(name: str, data: dict) -> "CardField":
@@ -96,6 +97,7 @@ class CardField:
             uppercase=bool(data.get("uppercase", False)),
             shadow=bool(data.get("shadow", True)),
             weight=str(data.get("weight", "regular")),
+            stroke_width=int(data.get("stroke_width", 0)),
         )
 
 
@@ -103,7 +105,7 @@ class CardField:
 class CardBar:
     name: str
     box: Tuple[float, float, float, float]
-    track_color: str = "#3A2328"
+    track_color: Optional[str] = "#3A2328"
     fill_color: str = "#E8A45C"
     fill_color_end: Optional[str] = None
     radius: Optional[int] = None
@@ -111,10 +113,11 @@ class CardBar:
     @staticmethod
     def from_dict(name: str, data: dict) -> "CardBar":
         box = data.get("box") or [0.1, 0.5, 0.9, 0.52]
+        track = data.get("track_color", "#3A2328")
         return CardBar(
             name=name,
             box=tuple(float(v) for v in box[:4]),
-            track_color=str(data.get("track_color", "#3A2328")),
+            track_color=str(track) if track else None,
             fill_color=str(data.get("fill_color", "#E8A45C")),
             fill_color_end=data.get("fill_color_end"),
             radius=data.get("radius"),
@@ -246,10 +249,13 @@ class CardRenderer:
         return get_display(arabic_reshaper.reshape(text))
 
     def _draw_text(self, draw: ImageDraw.ImageDraw, xy: Tuple[int, int], text: str,
-                   font: ImageFont.ImageFont, fill) -> None:
+                   font: ImageFont.ImageFont, fill, stroke_width: int = 0) -> None:
         kwargs = {}
         if self.has_raqm and _ARABIC_RANGE.search(text):
             kwargs = {"direction": "rtl", "language": "ar"}
+        if stroke_width:
+            kwargs["stroke_width"] = int(stroke_width)
+            kwargs["stroke_fill"] = (0, 0, 0, 210)
         draw.text(xy, text, font=font, fill=fill, **kwargs)
 
     def _wrap(self, draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -> List[str]:
@@ -415,7 +421,7 @@ class CardRenderer:
                     cursor_x = x0
                 if field.shadow:
                     self._draw_text(draw, (cursor_x + 2, cursor_y + 2), line, font, (0, 0, 0, 170))
-                self._draw_text(draw, (cursor_x, cursor_y), line, font, hex_to_rgb(field.color))
+                self._draw_text(draw, (cursor_x, cursor_y), line, font, hex_to_rgb(field.color), field.stroke_width)
                 cursor_y += line_height
                 if cursor_y > y1:
                     break
@@ -433,9 +439,10 @@ class CardRenderer:
             if x1 <= x0 or y1 <= y0:
                 continue
             radius = bar.radius if bar.radius is not None else max(1, (y1 - y0) // 2)
-            draw.rounded_rectangle(
-                (x0, y0, x1, y1), radius=radius, fill=hex_to_rgb(bar.track_color)
-            )
+            if bar.track_color:
+                draw.rounded_rectangle(
+                    (x0, y0, x1, y1), radius=radius, fill=hex_to_rgb(bar.track_color)
+                )
             filled = int((x1 - x0) * ratio)
             if filled > 0:
                 fill_width = max(filled, min(radius * 2, x1 - x0))
