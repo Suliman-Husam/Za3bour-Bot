@@ -934,7 +934,7 @@ class RelationshipCardTests(unittest.IsolatedAsyncioTestCase):
         counts = {field.name: field.value for field in embed.fields}
         self.assertEqual(counts.get("الحقائق"), "1")
         self.assertEqual(counts.get("المواقف"), "1")
-        self.assertEqual(data["tab1_label"], "")
+        self.assertEqual(data["tab1_label"], "INTRODUCTIONS")
         self.assertTrue(data["tab3_value"])
         self.assertTrue(data["level"])
 
