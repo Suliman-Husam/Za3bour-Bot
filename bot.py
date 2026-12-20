@@ -4899,8 +4899,8 @@ class ZaboorBot(commands.Bot):
         custom = getattr(member, "guild_avatar", None) or getattr(member, "avatar", None)
         if custom is None:
             return None
-        url = getattr(custom, "url", None)
-        if not url:
+        url = str(getattr(custom, "url", "") or "")
+        if not url or "/embed/avatars/" in url:
             return None
         try:
             timeout = aiohttp.ClientTimeout(total=CARD_AVATAR_TIMEOUT)
