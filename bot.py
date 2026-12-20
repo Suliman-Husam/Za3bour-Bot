@@ -4893,6 +4893,9 @@ class ZaboorBot(commands.Bot):
             return None
         # Only a custom avatar: the default Discord silhouette looks worse
         # than the initial-letter fallback drawn by the renderer.
+        display = getattr(member, "display_avatar", None)
+        if display is not None and getattr(display, "is_default", lambda: False)():
+            return None
         custom = getattr(member, "guild_avatar", None) or getattr(member, "avatar", None)
         if custom is None:
             return None
@@ -5008,7 +5011,7 @@ class ZaboorBot(commands.Bot):
             conversation_hint = str(shared[0].get("summary", ""))
         elif profile.get("recent_topics"):
             conversation_hint = "، ".join(str(t) for t in profile["recent_topics"][:2])
-        conversation_hint = conversation_hint.strip()[:38] or "لا محادثة محفوظة"
+        conversation_hint = conversation_hint.strip()[:16] or "لا محادثة محفوظة"
         data: Dict[str, object] = {
             "header": "ZA3BOUR AI",
             "name": card_name,
@@ -5017,7 +5020,7 @@ class ZaboorBot(commands.Bot):
             "tab1_label": "INTRODUCTIONS" if is_self else "SHARED MEMORIES",
             "tab1_value": str(introductions_total) if is_self else str(len(shared)),
             "tab2_label": "CONVERSATIONS",
-            "tab2_value": conversation_hint,
+            "tab2_value": (f"{len(episodes)} محادثات" if is_self else f"{len(shared)} مشتركة"),
             "tab3_label": "LAST SEEN",
             "tab3_value": last_seen,
             "level": (
@@ -5030,7 +5033,7 @@ class ZaboorBot(commands.Bot):
             "interest_2": f"02 · {chips[1]}" if len(chips) > 1 else "",
             "interest_3": f"03 · {chips[2]}" if len(chips) > 2 else "",
             "last_memory_label": "LAST MEMORY",
-            "last_memory": latest_text or "ما في ذكرى محفوظة بعد.",
+            "last_memory": (latest_text[:110] or "ما في ذكرى محفوظة بعد."),
             "quote": "“Every conversation leaves a memory.”",
             "quote_by": "— Za3bour AI",
         }
