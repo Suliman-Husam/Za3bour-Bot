@@ -71,7 +71,13 @@ if not getattr(sys, "_za3bour_health_started", False):
     sys._za3bour_health_started = True
 
     def run_server():
-        server = HTTPServer(('0.0.0.0', 10000), Handler)
+        port = int(os.getenv("PORT", "10000"))
+        try:
+            server = HTTPServer(('0.0.0.0', port), Handler)
+        except OSError as exc:
+            print(f"[HEALTH] could not bind port {port}: {exc}", flush=True)
+            return
+        print(f"[HEALTH] listening on 0.0.0.0:{port}", flush=True)
         server.serve_forever()
 
     threading.Thread(target=run_server, daemon=True).start()

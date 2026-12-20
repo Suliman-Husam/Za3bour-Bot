@@ -6667,6 +6667,13 @@ async def setup_slash_commands(bot: ZaboorBot):
 # 17. التشغيل
 # ============================================================
 async def main():
+    # Render expects an open port. server.py binds $PORT (default 10000);
+    # importing it is enough, and it is a no-op if already running.
+    if os.getenv("PORT") or os.getenv("RENDER"):
+        try:
+            import server  # noqa: F401
+        except Exception as e:
+            logger.error(f"health server failed: {type(e).__name__}")
     bot = ZaboorBot()
     try:
         await bot.start(DISCORD_TOKEN)
