@@ -50,6 +50,7 @@ from activity_core import (
     PROACTIVE_STYLE_HINTS, pick_proactive_fallback, is_duplicate_message,
     pick_bored_line, pick_button_label, normalize_movie_title, movies_too_similar,
     BORED_RESULT_IMAGES, BORED_INITIAL_IMAGE, MOOD_EMOJIS,
+    lifestyle_period, rest_activity_for, mood_panel_content, presence_for_state,
 )
 from web_core import (
     needs_web_search, extract_grounding_sources, format_sources,
@@ -63,6 +64,7 @@ from relationship_core import (
     apply_event, build_relationship_context, relationship_label, should_update,
 )
 from card_renderer import CardLayout, CardRenderer, sanitize_card_text
+import lifestyle_catalog as lifestyle_data
 
 import discord
 from discord import app_commands
@@ -205,6 +207,7 @@ LIFESTYLE_WEIGHTS = {
     "rest": float(os.getenv("LIFESTYLE_WEIGHT_REST", "0.20")),
     "other": float(os.getenv("LIFESTYLE_WEIGHT_OTHER", "0.10")),
 }
+LIFESTYLE_TIMEZONE = os.getenv("LIFESTYLE_TIMEZONE", "Asia/Damascus").strip() or "Asia/Damascus"
 
 # V7 settings
 IMAGE_DAILY_LIMIT = max(1, int(os.getenv("IMAGE_DAILY_LIMIT", "2")))
@@ -477,6 +480,7 @@ class MoodManager:
         self.previous_game: Optional[str] = None
         self.game_started_at: Optional[float] = None
         self.current_movie: Optional[str] = None
+        self.current_media_kind: str = "movie"
         self.previous_movie: Optional[str] = None
         self.movie_started_at: Optional[float] = None
         self.activity_started_at: Optional[float] = None
@@ -582,8 +586,9 @@ class MoodManager:
             if self.previous_game: parts.append(f"آخر لعبة سابقة: {self.previous_game}")
         elif self.current_activity == "netflix" and self.current_movie:
             elapsed = int((time.time() - (self.movie_started_at or time.time())) / 60)
-            parts.append(f"النشاط: يشاهد {self.current_movie} (منذ {elapsed} دقيقة)")
-            if self.previous_movie: parts.append(f"آخر فيلم سابق: {self.previous_movie}")
+            media_label = "مسلسل" if self.current_media_kind == "show" else "فيلم"
+            parts.append(f"النشاط: يشاهد {media_label} {self.current_movie} (منذ {elapsed} دقيقة)")
+            if self.previous_movie: parts.append(f"آخر عمل سابق: {self.previous_movie}")
         elif self.current_activity == "nothing": parts.append("النشاط: ما عم يعمل شي، قاعد فاضي")
         elif self.current_mood == "bored": parts.append("الحالة: مملّ وبده حدا يكلّمه")
         elif self.current_mood == "tired": parts.append("الحالة: نعسان/تعبان")
@@ -631,15 +636,16 @@ class MoodManager:
                 self.last_mood_change_at = time.time()
             logger.info("[STATE] gaming ended")
 
-    def start_netflix(self, movie: Optional[str] = None, duration: Optional[int] = None):
+    def start_netflix(self, movie: Optional[str] = None, duration: Optional[int] = None, kind: str = "movie"):
         if not movie: movie = random.choice(NETFLIX_MOVIES)
         if self.current_movie and self.current_movie != movie: self.previous_movie = self.current_movie
         self.current_movie = movie
+        self.current_media_kind = "show" if (kind or "").lower() == "show" else "movie"
         self.movie_started_at = time.time()
         self.current_activity = "netflix"
         self.activity_started_at = time.time()
         self.activity_expires_at = time.time() + (duration or IDLE_STATE_DURATION)
-        logger.info(f"[STATE] → netflix ({movie})")
+        logger.info(f"[STATE] → netflix/{self.current_media_kind} ({movie})")
 
     def end_netflix(self):
         if self.current_movie:
@@ -3539,12 +3545,21 @@ class LifestyleManager:
         self._running = False
         self._last_game: Optional[str] = None
         self._current_activity_id: Optional[int] = None
+        self._last_type: Optional[str] = None
+        self._last_name: Optional[str] = None
+        self._current_media_kind = "movie"
+        self._rest_mood = "normal"
+        try:
+            self._tz = ZoneInfo(LIFESTYLE_TIMEZONE)
+        except Exception:
+            self._tz = timezone.utc
 
     def start(self):
-        if not self._running:
-            self._running = True
-            self._task = asyncio.create_task(self._loop())
-            logger.info("[LIFESTYLE] Started.")
+        if self._running or (self._task and not self._task.done()):
+            return
+        self._running = True
+        self._task = asyncio.create_task(self._loop())
+        logger.info("[LIFESTYLE] Started.")
 
     async def stop(self):
         self._running = False
@@ -3580,126 +3595,187 @@ class LifestyleManager:
             logger.error(f"[LIFESTYLE] movie gate error: {type(e).__name__}")
         return True
 
-    async def _generate_movie(self) -> Optional[str]:
-        """AI-generated, deduplicated, persisted movie title (no fixed list)."""
+    async def _recent_titles(self, activity_type: str) -> List[str]:
         if not self.bot.db or self.bot.db.pool is None or not self.bot.guilds:
+            return []
+        try:
+            return await self.bot.db.get_recent_lifestyle_titles(
+                self.bot.guilds[0].id, activity_type, limit=80
+            )
+        except Exception:
+            return []
+
+    @staticmethod
+    def _pick_catalog(entries, recent) -> Optional[dict]:
+        if not entries:
             return None
-        guild_id = self.bot.guilds[0].id
-        history = await self.bot.db.get_recent_movie_keys(guild_id, limit=80)
-        used = [str(item["movie_key"]) for item in history]
-        for attempt in range(MOVIE_SUGGEST_ATTEMPTS):
-            if self.bot.ai_client.is_rate_limited():
-                return None
-            prompt = (
-                "Suggest the exact title of ONE real, well-known film. English only. "
-                f"Never repeat any of these: {used[:50]}. Return only the film title."
+        recent_keys = {normalize_movie_title(title) for title in (recent or [])}
+        fresh = [
+            entry for entry in entries
+            if normalize_movie_title(entry["title"]) not in recent_keys
+        ]
+        return random.choice(fresh or list(entries))
+
+    async def _generate_game(self) -> Optional[Tuple[str, str]]:
+        entry = self._pick_catalog(lifestyle_data.GAMES, await self._recent_titles("gaming"))
+        return (entry["title"], entry["id"]) if entry else None
+
+    async def _generate_movie(self) -> Optional[Tuple[str, str]]:
+        entry = self._pick_catalog(lifestyle_data.MOVIES, await self._recent_titles("movie"))
+        if not entry or not self.bot.db or not self.bot.guilds:
+            return None
+        recorded = await self.bot.db.record_movie(
+            self.bot.guilds[0].id, entry["title"],
+            normalize_movie_title(entry["title"]), MOVIE_MIN_GAP_HOURS,
+        )
+        return (entry["title"], entry["id"]) if recorded else None
+
+    async def _generate_show(self) -> Optional[Tuple[str, str]]:
+        entry = self._pick_catalog(lifestyle_data.SHOWS, await self._recent_titles("show"))
+        if not entry:
+            return None
+        # Shows share the existing 24h watching cadence with movies.
+        if self.bot.db and self.bot.guilds:
+            await self.bot.db.record_movie(
+                self.bot.guilds[0].id, entry["title"],
+                "show:" + normalize_movie_title(entry["title"]), MOVIE_MIN_GAP_HOURS,
             )
-            res = await self.bot.ai_client.ask(
-                system_prompt="You suggest real film titles. Reply with a title only.",
-                conversation_history=[], user_message=prompt, max_tokens=40,
-                use_grounding=False
-            )
-            if not res:
-                continue
-            title = " ".join(res.strip().replace('"', '').replace("'", "").split())[:200]
-            key = normalize_movie_title(title)
-            if not key:
-                continue
-            if any(movies_too_similar(key, old) for old in used):
-                continue
-            if self.bot.ai_client.is_rate_limited():
-                return None
-            verified = await self.bot.ai_client.ask(
-                system_prompt="You verify film titles. Reply YES only for a real film, otherwise NO.",
-                conversation_history=[], user_message=f'Is "{title}" a real film?',
-                max_tokens=30, use_grounding=True
-            )
-            if verified and re.search(r"\bno\b|not a (?:real )?film|fictional", verified, re.I):
-                continue
-            if await self.bot.db.record_movie(guild_id, title, key, MOVIE_MIN_GAP_HOURS):
-                return english_or_fallback(title, "Watching a Movie")
+        return (entry["title"], entry["id"])
+
+    async def _generate_watching(self) -> Optional[Tuple[str, str]]:
+        """Movie or show inside the SAME existing watching weight."""
+        if random.random() < 0.5:
+            movie = await self._generate_movie()
+            if movie:
+                self._current_media_kind = "movie"
+                return movie
+        show = await self._generate_show()
+        if show:
+            self._current_media_kind = "show"
+            return show
+        movie = await self._generate_movie()
+        if movie:
+            self._current_media_kind = "movie"
+            return movie
         return None
 
-    async def _generate_activity(self, activity_type: str) -> Optional[str]:
+    async def _generate_activity(self, activity_type: str) -> Tuple[Optional[str], Optional[str]]:
         if activity_type == "netflix":
-            return await self._generate_movie()
-        recent = []
-        if self.bot.db and self.bot.guilds:
-            try: recent = await self.bot.db.get_recent_activities(self.bot.guilds[0].id, 10)
-            except Exception: pass
-        recent_str = ", ".join(recent) if recent else "none"
-        for attempt in range(3):
-            if self.bot.ai_client.is_rate_limited():
-                return None
-            prompt = (
-                f"Suggest one short English name for a {activity_type} activity of a gamer. "
-                f"Do not repeat: {recent_str}. Return only the name."
-            )
-            res = await self.bot.ai_client.ask(
-                system_prompt="You name activities. Reply with the name only.",
-                conversation_history=[], user_message=prompt, max_tokens=30,
-                use_grounding=False
-            )
-            if res:
-                candidate = english_or_fallback(
-                    " ".join(res.strip().replace('"', '').replace("'", "").split()),
-                    "Gaming" if activity_type == "gaming" else "Resting"
-                )
-                if not any(candidate.lower() == r.lower() for r in recent):
-                    return candidate
+            picked = await self._generate_watching()
+            if picked:
+                return picked
+            activity_type = "gaming"
         if activity_type == "gaming":
-            return random.choice(PRESENCE_GAMES)
-        return "Resting"
+            picked = await self._generate_game()
+            if picked:
+                return picked
+        name, mood = rest_activity_for(self._now_period())
+        self._rest_mood = mood
+        return (name, None)
+
+    def _now_period(self) -> str:
+        try:
+            return lifestyle_period(datetime.now(self._tz).hour)
+        except Exception:
+            return lifestyle_period(datetime.now(timezone.utc).hour)
 
     async def _apply_presence(self, activity_type: str, name: str):
         try:
             mood = self.bot.mood_manager.get_mood_label()
-            label = presence_name(activity_type, name, mood)
-            if activity_type == "gaming":
-                activity = discord.Game(name=label)
-            elif activity_type == "netflix":
-                activity = discord.Activity(type=discord.ActivityType.watching, name=label)
+            state = presence_for_state(activity_type, name, mood, self._current_media_kind)
+            if state["kind"] == "playing":
+                activity = discord.Game(name=state["name"])
+            elif state["kind"] == "watching":
+                activity = discord.Activity(
+                    type=discord.ActivityType.watching, name=state["name"]
+                )
             else:
-                emoji = "😴" if activity_type == "rest" else "🎮"
-                activity = discord.CustomActivity(name=label, emoji=emoji)
+                activity = discord.CustomActivity(
+                    name=state["name"], emoji=state.get("emoji")
+                )
             await self.bot.change_presence(activity=activity)
         except Exception as e:
             logger.error(f"[LIFESTYLE] presence failed: {type(e).__name__}")
 
+    async def _restore_persisted_state(self):
+        if not self.bot.db or self.bot.db.pool is None or not self.bot.guilds:
+            return
+        try:
+            state = await self.bot.db.get_lifestyle_state(self.bot.guilds[0].id)
+        except Exception:
+            return
+        if not state or not state.get("activity_name"):
+            return
+        next_at = state.get("next_at")
+        now = datetime.now(timezone.utc)
+        if not isinstance(next_at, datetime) or next_at <= now:
+            return
+        act_type = state.get("activity_type") or "rest"
+        name = state["activity_name"]
+        content_id = state.get("content_id")
+        self._last_type, self._last_name = act_type, name
+        self._current_media_kind = (
+            "show" if any(show["id"] == content_id for show in lifestyle_data.SHOWS) else "movie"
+        )
+        if act_type == "gaming":
+            self.bot.mood_manager.set_current_game(name)
+        elif act_type == "netflix":
+            self.bot.mood_manager.start_netflix(name, kind=self._current_media_kind)
+        else:
+            self.bot.mood_manager._clear_activity()
+        await self._apply_presence(act_type, name)
+        remaining = (next_at - now).total_seconds()
+        logger.info(f"[LIFESTYLE] Restored '{name}' for {remaining:.0f}s")
+        await asyncio.sleep(min(max(30, remaining), 7200))
+
     async def _loop(self):
         await asyncio.sleep(15)
+        await self._restore_persisted_state()
         while self._running:
-            if self.bot.ai_client.is_rate_limited():
-                await asyncio.sleep(60)
-                continue
             try:
                 act_type = self._pick_activity_type()
                 if act_type == "netflix" and not await self._can_watch_movie():
                     act_type = "gaming"
-                name = await self._generate_activity(act_type)
+                name, content_id = await self._generate_activity(act_type)
                 if act_type == "netflix" and not name:
                     act_type = "gaming"
-                    name = await self._generate_activity("gaming")
+                    name, content_id = await self._generate_activity("gaming")
                 if not name:
                     name = "Idle"
+
+                previous_type, previous_name = self._last_type, self._last_name
+                self._last_type, self._last_name = act_type, name
 
                 if self._current_activity_id and self.bot.db:
                     await self.bot.db.log_activity_end(self._current_activity_id)
 
-                if self.bot.guilds and self.bot.db:
-                    self._current_activity_id = await self.bot.db.log_activity_start(self.bot.guilds[0].id, act_type, name)
+                guild = self.bot.guilds[0] if self.bot.guilds else None
+                if guild and self.bot.db:
+                    self._current_activity_id = await self.bot.db.log_activity_start(guild.id, act_type, name)
+                    await self.bot.db.record_lifestyle_start(
+                        guild.id, act_type, content_id or normalize_movie_title(name), name
+                    )
 
                 if act_type == "gaming":
                     self.bot.mood_manager.set_current_game(name)
                 elif act_type == "netflix":
-                    self.bot.mood_manager.start_netflix(name)
+                    self.bot.mood_manager.start_netflix(name, kind=self._current_media_kind)
                 else:
                     self.bot.mood_manager._clear_activity()
-                    self.bot.mood_manager.apply_mood_state("normal", "lifestyle_rest", 1800)
+                    self.bot.mood_manager.apply_mood_state(self._rest_mood, "lifestyle_rest", 1800)
 
                 await self._apply_presence(act_type, name)
-                
+
                 wait_time = random.randint(1800, 7200)
+                if guild and self.bot.db:
+                    now = datetime.now(timezone.utc)
+                    await self.bot.db.save_lifestyle_state(guild.id, {
+                        "activity_type": act_type, "activity_name": name,
+                        "content_id": content_id, "previous_type": previous_type,
+                        "previous_name": previous_name, "started_at": now,
+                        "next_at": now + timedelta(seconds=wait_time),
+                        "period": self._now_period(),
+                    })
                 await asyncio.sleep(wait_time)
             except Exception as e:
                 logger.error(f"[LIFESTYLE] loop error: {type(e).__name__}")
@@ -6192,28 +6268,28 @@ async def setup_slash_commands(bot: ZaboorBot):
 
     @tree.command(name="zaboor_mood", description="Show Za3bour's current mood and activity")
     async def cmd_mood(interaction: discord.Interaction):
-        # One snapshot for text and image so they can never disagree.
+        # One snapshot, exactly three possible panels: playing, watching, mood.
         mood = bot.mood_manager.get_mood_label()
         activity = bot.mood_manager.get_current_activity()
-        current_game = bot.mood_manager.get_current_game()
-        current_movie = bot.mood_manager.get_current_movie()
+        game = bot.mood_manager.get_current_game()
+        media = bot.mood_manager.get_current_movie()
+        media_kind = getattr(bot.mood_manager, "current_media_kind", "movie")
+        panel = mood_panel_content(mood, activity, game, media, media_kind)
         embed = discord.Embed(
-            title="🎭 Za3bour — Current State",
-            description=f"**Mood: {display_mood(mood)}** {display_mood_emoji(mood)}\n{display_mood_description(mood)}",
+            title=panel["title"], description=panel["description"],
             color=discord.Color.gold(),
         )
-        embed.add_field(name="🎭 Mood", value=display_mood(mood), inline=True)
-        embed.add_field(name="🛋️ Activity", value=display_activity(activity, current_game, current_movie), inline=True)
-        if activity == "gaming" and current_game:
-            embed.add_field(name="🎮 Now Playing", value=english_or_fallback(current_game, "Gaming"), inline=False)
-        if activity == "netflix" and current_movie:
-            embed.add_field(name="🎬 Watching", value=english_or_fallback(current_movie, "Watching a Movie"), inline=False)
-        # Internal emotion vectors are deliberately NOT shown to members.
-        image_path = bot.mood_manager.get_mood_image_path(mood=mood, activity=activity)
+        if panel["image_key"] == "gaming":
+            image_path = bot.mood_manager.get_mood_image_path(mood="videogames", activity="gaming")
+        elif panel["image_key"] == "watching":
+            image_path = bot.mood_manager.get_mood_image_path(mood=mood, activity="netflix")
+        else:
+            image_path = bot.mood_manager.get_mood_image_path(mood=mood)
         if image_path and Path(image_path).is_file():
-            file = discord.File(image_path, filename="mood.png")
             embed.set_image(url="attachment://mood.png")
-            await interaction.response.send_message(embed=embed, file=file)
+            await interaction.response.send_message(
+                embed=embed, file=discord.File(image_path, filename="mood.png")
+            )
         else:
             await interaction.response.send_message(embed=embed)
 

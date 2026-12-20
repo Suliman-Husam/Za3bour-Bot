@@ -90,12 +90,13 @@ def display_mood_emoji(mood: Optional[str]) -> str:
 
 
 def display_activity(activity: Optional[str], game: Optional[str] = None,
-                     movie: Optional[str] = None) -> str:
+                     movie: Optional[str] = None, media_kind: str = "movie") -> str:
     key = (activity or "").lower()
     if key == "gaming":
         return f"Playing {game}" if game else "Gaming"
     if key == "netflix":
-        return f"Watching a Movie: {movie}" if movie else "Watching a Movie"
+        noun = "Show" if (media_kind or "").lower() == "show" else "Movie"
+        return f"Watching a {noun}: {movie}" if movie else f"Watching a {noun}"
     if key == "nothing":
         return "Idle"
     if key == "rest":
@@ -313,3 +314,77 @@ def movies_too_similar(first: str, second: str, threshold: float = 0.85) -> bool
     if a in b or b in a:
         return True
     return SequenceMatcher(None, a, b).ratio() >= threshold
+
+
+# ---------------------------------------------------------------------------
+# Lifestyle routine / Mood panel / Presence
+# ---------------------------------------------------------------------------
+
+PERIODS: tuple = ("late_night", "morning", "afternoon", "evening", "night")
+
+_REST_BY_PERIOD = {
+    "morning": ("Having Coffee", "normal"),
+    "afternoon": ("Taking a Break", "normal"),
+    "evening": ("Relaxing", "normal"),
+    "night": ("Relaxing", "normal"),
+    "late_night": ("Sleeping", "tired"),
+}
+
+
+def lifestyle_period(hour: int) -> str:
+    """Virtual day period from the real hour (no weight changes)."""
+    hour = int(hour) % 24
+    if 5 <= hour < 11:
+        return "morning"
+    if 11 <= hour < 16:
+        return "afternoon"
+    if 16 <= hour < 21:
+        return "evening"
+    if 21 <= hour < 24:
+        return "night"
+    return "late_night"
+
+
+def rest_activity_for(period: str) -> tuple:
+    return _REST_BY_PERIOD.get(period, ("Relaxing", "normal"))
+
+
+def mood_panel_content(mood: Optional[str], activity: Optional[str],
+                       game: Optional[str] = None, media: Optional[str] = None,
+                       media_kind: str = "movie") -> dict:
+    """Exactly three possible panels: playing, watching, or mood only."""
+    if (activity or "").lower() == "gaming" and game:
+        return {
+            "title": "🎮 Now Playing",
+            "description": f"**{english_or_fallback(game, 'Gaming')}**",
+            "image_key": "gaming",
+        }
+    if (activity or "").lower() == "netflix" and media:
+        return {
+            "title": "🎬 Now Watching",
+            "description": f"**{media}**",
+            "image_key": "watching",
+        }
+    label = display_mood(mood)
+    return {
+        "title": f"{display_mood_emoji(mood)} {label}",
+        "description": display_mood_description(mood),
+        "image_key": "mood",
+    }
+
+
+def presence_for_state(activity: Optional[str], name: Optional[str],
+                       mood: Optional[str], media_kind: str = "movie") -> dict:
+    """Clean English Presence derived from the single current state."""
+    if (activity or "").lower() == "gaming" and name:
+        return {"kind": "playing", "name": english_or_fallback(name, "Gaming")}
+    if (activity or "").lower() == "netflix" and name:
+        return {"kind": "watching", "name": english_or_fallback(name, "Watching a Movie")}
+    mood_key = (mood or "normal").lower()
+    if mood_key == "tired":
+        return {"kind": "custom", "name": "Sleeping", "emoji": "😴"}
+    if mood_key == "sick":
+        return {"kind": "custom", "name": "Sick", "emoji": "🤒"}
+    if (activity or "").lower() == "nothing":
+        return {"kind": "custom", "name": "Idle", "emoji": "🎮"}
+    return {"kind": "custom", "name": "Relaxing", "emoji": "🎧"}

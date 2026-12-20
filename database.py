@@ -235,6 +235,34 @@ class UserProfileDB:
             PRIMARY KEY (guild_id, user_id)
         );
 
+        -- Unified lifestyle content history (dedupe survives restarts).
+        CREATE TABLE IF NOT EXISTS lifestyle_history (
+            id BIGSERIAL PRIMARY KEY,
+            guild_id BIGINT NOT NULL,
+            activity_type TEXT NOT NULL,
+            content_id TEXT NOT NULL,
+            content_title TEXT NOT NULL,
+            started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            ended_at TIMESTAMPTZ,
+            status TEXT NOT NULL DEFAULT 'active'
+        );
+        CREATE INDEX IF NOT EXISTS idx_lifestyle_history_recent
+            ON lifestyle_history (guild_id, activity_type, started_at DESC);
+
+        -- Persisted current routine state (restored after restart).
+        CREATE TABLE IF NOT EXISTS lifestyle_state (
+            guild_id BIGINT PRIMARY KEY,
+            activity_type TEXT,
+            activity_name TEXT,
+            content_id TEXT,
+            previous_type TEXT,
+            previous_name TEXT,
+            started_at TIMESTAMPTZ,
+            next_at TIMESTAMPTZ,
+            period TEXT,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+
         CREATE TABLE IF NOT EXISTS conversation_summaries (
             id BIGSERIAL PRIMARY KEY,
             guild_id BIGINT NOT NULL,
@@ -619,6 +647,99 @@ class UserProfileDB:
         except Exception as e:
             logger.error(f"delete_relationship_state error: {type(e).__name__}")
             return False
+
+    # ------------------------------------------------------------------
+    # Lifestyle catalogs / routine state
+    # ------------------------------------------------------------------
+    async def get_recent_lifestyle_titles(self, guild_id: int, activity_type: str, limit: int = 60) -> List[str]:
+        if self.pool is None: return []
+        try:
+            async with self.pool.acquire() as conn:
+                rows = await conn.fetch(
+                    "SELECT content_title FROM lifestyle_history "
+                    "WHERE guild_id=$1 AND activity_type=$2 "
+                    "ORDER BY started_at DESC LIMIT $3",
+                    guild_id, activity_type, limit,
+                )
+                return [str(r["content_title"]) for r in rows]
+        except Exception as e:
+            logger.error(f"get_recent_lifestyle_titles error: {type(e).__name__}")
+            return []
+
+    async def record_lifestyle_start(self, guild_id: int, activity_type: str, content_id: str, content_title: str) -> Optional[int]:
+        if self.pool is None: return None
+        try:
+            async with self.pool.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute(
+                        "UPDATE lifestyle_history SET ended_at=NOW(), status='completed' "
+                        "WHERE guild_id=$1 AND status='active'", guild_id,
+                    )
+                    row = await conn.fetchrow(
+                        "INSERT INTO lifestyle_history (guild_id, activity_type, content_id, content_title) "
+                        "VALUES ($1,$2,$3,$4) RETURNING id",
+                        guild_id, activity_type, content_id, content_title,
+                    )
+                    return int(row["id"]) if row else None
+        except Exception as e:
+            logger.error(f"record_lifestyle_start error: {type(e).__name__}")
+            return None
+
+    async def record_lifestyle_end(self, activity_id: int) -> bool:
+        if self.pool is None or not activity_id: return False
+        try:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    "UPDATE lifestyle_history SET ended_at=NOW(), status='completed' WHERE id=$1",
+                    activity_id,
+                )
+            return True
+        except Exception as e:
+            logger.error(f"record_lifestyle_end error: {type(e).__name__}")
+            return False
+
+    async def save_lifestyle_state(self, guild_id: int, state: Dict[str, Any]) -> bool:
+        if self.pool is None: return False
+        try:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO lifestyle_state
+                        (guild_id, activity_type, activity_name, content_id,
+                         previous_type, previous_name, started_at, next_at, period, updated_at)
+                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW())
+                    ON CONFLICT (guild_id) DO UPDATE SET
+                        activity_type=EXCLUDED.activity_type,
+                        activity_name=EXCLUDED.activity_name,
+                        content_id=EXCLUDED.content_id,
+                        previous_type=EXCLUDED.previous_type,
+                        previous_name=EXCLUDED.previous_name,
+                        started_at=EXCLUDED.started_at,
+                        next_at=EXCLUDED.next_at,
+                        period=EXCLUDED.period,
+                        updated_at=NOW()
+                    """,
+                    guild_id, state.get("activity_type"), state.get("activity_name"),
+                    state.get("content_id"), state.get("previous_type"),
+                    state.get("previous_name"), state.get("started_at"),
+                    state.get("next_at"), state.get("period"),
+                )
+            return True
+        except Exception as e:
+            logger.error(f"save_lifestyle_state error: {type(e).__name__}")
+            return False
+
+    async def get_lifestyle_state(self, guild_id: int) -> Optional[Dict[str, Any]]:
+        if self.pool is None: return None
+        try:
+            async with self.pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    "SELECT * FROM lifestyle_state WHERE guild_id=$1", guild_id
+                )
+                return dict(row) if row else None
+        except Exception as e:
+            logger.error(f"get_lifestyle_state error: {type(e).__name__}")
+            return None
 
     async def _apply_safe_migrations(self):
         if self.pool is None: return
