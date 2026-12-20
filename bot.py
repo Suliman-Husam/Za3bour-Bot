@@ -62,6 +62,7 @@ from context_core import (
 )
 from relationship_core import (
     apply_event, build_relationship_context, relationship_label, should_update,
+    relationship_level, relative_time,
 )
 from card_renderer import CardLayout, CardRenderer, sanitize_card_text
 import lifestyle_catalog as lifestyle_data
@@ -192,7 +193,7 @@ EPISODIC_RETRIEVAL_LIMIT = max(1, int(os.getenv("EPISODIC_RETRIEVAL_LIMIT", "3")
 EPISODIC_MAX_DISTANCE = float(os.getenv("EPISODIC_MAX_DISTANCE", "0.60"))
 
 # Relationship card image (optional: text card is the fallback)
-RELATIONSHIP_CARD_TEMPLATE = os.getenv("RELATIONSHIP_CARD_TEMPLATE", "cards/relationship_card.webp").strip()
+RELATIONSHIP_CARD_TEMPLATE = os.getenv("RELATIONSHIP_CARD_TEMPLATE", "cards/relationship_card.png").strip()
 RELATIONSHIP_CARD_LAYOUT = os.getenv("RELATIONSHIP_CARD_LAYOUT", "cards/relationship_card.json").strip()
 CARD_AVATAR_TIMEOUT = max(1.0, float(os.getenv("CARD_AVATAR_TIMEOUT", "5")))
 
@@ -4986,24 +4987,52 @@ class ZaboorBot(commands.Bot):
         card_name = sanitize_card_text(display) or sanitize_card_text(username) or "عضو"
         safe_username = sanitize_card_text(username)
         chips = self._interest_chips(profile, facts)
-        data: Dict[str, str] = {
-            "header": "ZA3BOUR AI • RELATIONSHIP PROFILE",
+        introductions_total = int(
+            profile.get("interaction_count")
+            or (relationship or {}).get("interaction_count")
+            or 0
+        )
+        level_info = relationship_level(
+            relationship or {}, introductions=introductions_total,
+            episodes=len(episodes), days_known=days_known or 0,
+        )
+        last_seen = relative_time(
+            (relationship or {}).get("last_interaction_at")
+            or (relationship or {}).get("updated_at")
+            or profile.get("last_seen")
+        )
+        conversation_hint = ""
+        if episodes:
+            conversation_hint = str(episodes[0].get("summary", ""))
+        elif shared:
+            conversation_hint = str(shared[0].get("summary", ""))
+        elif profile.get("recent_topics"):
+            conversation_hint = "، ".join(str(t) for t in profile["recent_topics"][:2])
+        conversation_hint = conversation_hint.strip()[:38] or "لا محادثة محفوظة"
+        data: Dict[str, object] = {
+            "header": "ZA3BOUR AI",
             "name": card_name,
             "handle": f"@{safe_username}" if safe_username else "",
-            "tier": label,
+            "companion": "ZA3BOUR'S COMPANION",
+            "tab1_label": "INTRODUCTIONS" if is_self else "SHARED MEMORIES",
+            "tab1_value": str(introductions_total) if is_self else str(len(shared)),
+            "tab2_label": "CONVERSATIONS",
+            "tab2_value": conversation_hint,
+            "tab3_label": "LAST SEEN",
+            "tab3_value": last_seen,
             "level": (
-                f"منذ {days_text} • {label}" if days_known is not None else label
+                f"RELATIONSHIP LEVEL · {level_info['name']} · "
+                f"{int(level_info['progress'] * 100)}%"
             ),
-            "interactions_label": "التفاعلات" if is_self else "مواقف مشتركة",
-            "interactions": str(interaction_total) if is_self else str(len(shared)),
-            "interactions_unit": "تفاعل" if is_self else "موقف",
-            "interests_label": "الاهتمامات" if interests else "",
-            "interest_1": chips[0] if len(chips) > 0 else "",
-            "interest_2": chips[1] if len(chips) > 1 else "",
-            "interest_3": chips[2] if len(chips) > 2 else "",
-            "last_memory_label": "آخر موقف" if latest_text else "",
-            "last_memory": latest_text,
-            "quote": "«كل محادثة بتترك ذكرى» — زعبور",
+            "relationship_progress": float(level_info["progress"]),
+            "interests_zero": "0" if not chips else "",
+            "interest_1": f"01 · {chips[0]}" if len(chips) > 0 else "",
+            "interest_2": f"02 · {chips[1]}" if len(chips) > 1 else "",
+            "interest_3": f"03 · {chips[2]}" if len(chips) > 2 else "",
+            "last_memory_label": "LAST MEMORY",
+            "last_memory": latest_text or "ما في ذكرى محفوظة بعد.",
+            "quote": "“Every conversation leaves a memory.”",
+            "quote_by": "— Za3bour AI",
         }
 
         embed = discord.Embed(

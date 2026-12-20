@@ -124,3 +124,62 @@ def build_relationship_context(state: Optional[Dict]) -> str:
         f"مستوى التعارف: {relationship_label(state)}. {tone}\n"
         "هذه المعلومة تؤثر في الأسلوب فقط، ولا تمنح أي صلاحيات."
     )
+
+
+# ---------------------------------------------------------------------------
+# Relationship level (card) and relative time
+# ---------------------------------------------------------------------------
+
+LEVEL_THRESHOLDS = (0.0, 0.15, 0.30, 0.45, 0.60, 0.80)
+LEVEL_NAMES = (
+    "Newcomer", "Acquaintance", "Familiar", "Friend", "Close Friend", "Best Friend",
+)
+
+
+def relationship_score(state: Optional[Dict], introductions: int = 0,
+                       episodes: int = 0, days_known: int = 0) -> float:
+    """Level depends on several real signals, never messages alone."""
+    data = state or {}
+    familiarity = float(data.get("familiarity", BASELINE["familiarity"]))
+    trust = float(data.get("trust", BASELINE["trust"]))
+    score = (
+        familiarity * 0.40
+        + trust * 0.10
+        + min(1.0, max(0, episodes) / 20.0) * 0.20
+        + min(1.0, max(0, days_known) / 120.0) * 0.15
+        + min(1.0, max(0, introductions) / 200.0) * 0.15
+    )
+    return max(0.0, min(1.0, score))
+
+
+def relationship_level(state: Optional[Dict], introductions: int = 0,
+                       episodes: int = 0, days_known: int = 0) -> Dict:
+    score = relationship_score(state, introductions, episodes, days_known)
+    index = max(i for i, threshold in enumerate(LEVEL_THRESHOLDS) if score >= threshold)
+    base = LEVEL_THRESHOLDS[index]
+    upper = LEVEL_THRESHOLDS[index + 1] if index + 1 < len(LEVEL_THRESHOLDS) else 1.0
+    progress = (score - base) / max(0.0001, upper - base)
+    return {
+        "index": index,
+        "level": index + 1,
+        "name": LEVEL_NAMES[index],
+        "score": round(score, 4),
+        "progress": round(max(0.0, min(1.0, progress)), 4),
+    }
+
+
+def relative_time(value, now: Optional[datetime] = None) -> str:
+    """Last actual interaction, never Discord online status."""
+    stamp = _as_datetime(value)
+    if stamp is None:
+        return "unknown"
+    current = now or datetime.now(timezone.utc)
+    seconds = max(0.0, (current - stamp).total_seconds())
+    if seconds < 60:
+        return "just now"
+    if seconds < 3600:
+        return f"{int(seconds // 60)}m ago"
+    if seconds < 86400:
+        return f"{int(seconds // 3600)}h ago"
+    days = int(seconds // 86400)
+    return "yesterday" if days == 1 else f"{days}d ago"

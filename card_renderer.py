@@ -22,6 +22,7 @@ from PIL import Image, ImageDraw, ImageFont, features
 
 _ARABIC_RANGE = re.compile(r"[\u0600-\u06ff]")
 _DEFAULT_FONT_CANDIDATES = (
+    "assets/Amiri/Amiri-Regular.ttf",
     "assets/IBM_Plex_Sans_Arabic/IBMPlexSansArabic-Regular.ttf",
     "fonts/Cairo-Regular.ttf",
     "fonts/NotoNaskhArabic-Regular.ttf",
@@ -31,6 +32,7 @@ _DEFAULT_FONT_CANDIDATES = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 )
 _DEFAULT_BOLD_FONT_CANDIDATES = (
+    "assets/Amiri/Amiri-Bold.ttf",
     "assets/IBM_Plex_Sans_Arabic/IBMPlexSansArabic-Bold.ttf",
     "assets/IBM_Plex_Sans_Arabic/IBMPlexSansArabic-SemiBold.ttf",
     "fonts/Cairo-Bold.ttf",
@@ -97,11 +99,51 @@ class CardField:
         )
 
 
+@dataclass(frozen=True)
+class CardBar:
+    name: str
+    box: Tuple[float, float, float, float]
+    track_color: str = "#3A2328"
+    fill_color: str = "#E8A45C"
+    radius: Optional[int] = None
+
+    @staticmethod
+    def from_dict(name: str, data: dict) -> "CardBar":
+        box = data.get("box") or [0.1, 0.5, 0.9, 0.52]
+        return CardBar(
+            name=name,
+            box=tuple(float(v) for v in box[:4]),
+            track_color=str(data.get("track_color", "#3A2328")),
+            fill_color=str(data.get("fill_color", "#E8A45C")),
+            radius=data.get("radius"),
+        )
+
+
+@dataclass(frozen=True)
+class CardBackdrop:
+    box: Tuple[float, float, float, float]
+    fill: str = "#1A0D12"
+    alpha: int = 140
+    radius: Optional[int] = None
+
+    @staticmethod
+    def from_dict(data: dict) -> "CardBackdrop":
+        box = data.get("box") or [0.1, 0.1, 0.9, 0.2]
+        return CardBackdrop(
+            box=tuple(float(v) for v in box[:4]),
+            fill=str(data.get("fill", "#1A0D12")),
+            alpha=int(data.get("alpha", 140)),
+            radius=data.get("radius"),
+        )
+
+
 @dataclass
 class CardLayout:
     template: str
     fields: Dict[str, CardField] = field(default_factory=dict)
     avatar: Optional[dict] = None
+    bars: Dict[str, CardBar] = field(default_factory=dict)
+    backdrops: List[CardBackdrop] = field(default_factory=list)
 
     @staticmethod
     def from_dict(data: dict) -> "CardLayout":
@@ -110,10 +152,22 @@ class CardLayout:
             for name, value in (data.get("fields") or {}).items()
             if isinstance(value, dict)
         }
+        bars = {
+            name: CardBar.from_dict(name, value)
+            for name, value in (data.get("bars") or {}).items()
+            if isinstance(value, dict)
+        }
+        backdrops = [
+            CardBackdrop.from_dict(value)
+            for value in (data.get("backdrops") or [])
+            if isinstance(value, dict)
+        ]
         return CardLayout(
             template=str(data.get("template", "cards/relationship_card.png")),
             fields=fields,
             avatar=data.get("avatar") if isinstance(data.get("avatar"), dict) else None,
+            bars=bars,
+            backdrops=backdrops,
         )
 
     @staticmethod
@@ -304,8 +358,22 @@ class CardRenderer:
         if template is None:
             return None
         canvas = template.copy()
-        draw = ImageDraw.Draw(canvas)
         width, height = canvas.size
+        if self.layout.backdrops:
+            overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+            overlay_draw = ImageDraw.Draw(overlay)
+            for backdrop in self.layout.backdrops:
+                x0, y0, x1, y1 = (
+                    int(backdrop.box[0] * width), int(backdrop.box[1] * height),
+                    int(backdrop.box[2] * width), int(backdrop.box[3] * height),
+                )
+                radius = backdrop.radius if backdrop.radius is not None else 12
+                overlay_draw.rounded_rectangle(
+                    (x0, y0, x1, y1), radius=radius,
+                    fill=hex_to_rgb(backdrop.fill, backdrop.alpha),
+                )
+            canvas = Image.alpha_composite(canvas, overlay)
+        draw = ImageDraw.Draw(canvas)
         self._paste_avatar(canvas, avatar_bytes, avatar_label)
 
         for name, field in self.layout.fields.items():
@@ -342,6 +410,29 @@ class CardRenderer:
                 cursor_y += line_height
                 if cursor_y > y1:
                     break
+
+        for name, bar in self.layout.bars.items():
+            try:
+                ratio = float(data.get(name, 0) or 0)
+            except (TypeError, ValueError):
+                ratio = 0.0
+            ratio = max(0.0, min(1.0, ratio))
+            x0, y0, x1, y1 = (
+                int(bar.box[0] * width), int(bar.box[1] * height),
+                int(bar.box[2] * width), int(bar.box[3] * height),
+            )
+            if x1 <= x0 or y1 <= y0:
+                continue
+            radius = bar.radius if bar.radius is not None else max(1, (y1 - y0) // 2)
+            draw.rounded_rectangle(
+                (x0, y0, x1, y1), radius=radius, fill=hex_to_rgb(bar.track_color)
+            )
+            filled = int((x1 - x0) * ratio)
+            if filled > 0:
+                draw.rounded_rectangle(
+                    (x0, y0, x0 + max(filled, min(radius * 2, x1 - x0)), y1),
+                    radius=radius, fill=hex_to_rgb(bar.fill_color),
+                )
 
         output = io.BytesIO()
         canvas.convert("RGB").save(output, format="PNG", optimize=True)
