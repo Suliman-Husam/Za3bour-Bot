@@ -267,6 +267,14 @@ class CardRenderer:
         lines.append(current)
         return lines
 
+    @staticmethod
+    def _line_height(font) -> int:
+        """Typographic leading (1.28x) instead of the font's full bbox padding."""
+        size = getattr(font, "size", None)
+        if size:
+            return max(1, int(size * 1.28))
+        return 20
+
     def _fit(self, draw: ImageDraw.ImageDraw, text: str,
              field: CardField, width: int, height: int):
         """Largest font size that fits, with ellipsis as the last resort."""
@@ -275,8 +283,7 @@ class CardRenderer:
             lines = self._wrap(draw, text, font, width)
             if len(lines) > field.max_lines:
                 continue
-            heights = [draw.textbbox((0, 0), line, font=font)[3] for line in lines]
-            if sum(heights) + 4 * max(0, len(lines) - 1) <= height:
+            if self._line_height(font) * len(lines) <= height:
                 return font, lines
         font = self._font(field.min_size, field.weight)
         lines = self._wrap(draw, text, font, width)[: field.max_lines]
@@ -394,7 +401,7 @@ class CardRenderer:
             )
             box_width, box_height = max(1, x1 - x0), max(1, y1 - y0)
             font, lines = self._fit(draw, shaped, field, box_width, box_height)
-            line_height = draw.textbbox((0, 0), "أجر", font=font)[3] + 4
+            line_height = self._line_height(font)
             cursor_y = y0 + max(0, (box_height - line_height * len(lines)) // 2)
             for line in lines:
                 line_width = draw.textbbox((0, 0), line, font=font)[2]
