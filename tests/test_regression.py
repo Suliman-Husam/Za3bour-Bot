@@ -958,6 +958,22 @@ class RelationshipCardTests(unittest.IsolatedAsyncioTestCase):
         interaction.followup.send.assert_awaited_once()
 
 
+class LifestylePickTests(unittest.TestCase):
+    def test_pick_avoids_recent_titles(self):
+        entries = [{"id": "a", "title": "Alpha"}, {"id": "b", "title": "Beta"}]
+        picked = {
+            bot_module.LifestyleManager._pick_catalog(entries, ["Alpha"])["title"]
+            for _ in range(20)
+        }
+        self.assertEqual(picked, {"Beta"})
+
+    def test_pick_falls_back_when_everything_is_recent(self):
+        entries = [{"id": "a", "title": "Alpha"}]
+        self.assertEqual(
+            bot_module.LifestyleManager._pick_catalog(entries, ["Alpha"])["title"], "Alpha"
+        )
+
+
 class UnitTests(unittest.IsolatedAsyncioTestCase):
     async def test_refusal_and_technical_failures_are_separate(self):
         self.assertTrue(bot_module.GroqClient._is_refusal_text("I can't help with that."))

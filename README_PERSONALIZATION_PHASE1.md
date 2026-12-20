@@ -102,7 +102,7 @@
 
 ```text
 python -m unittest discover -s tests
-Ran 100 tests in 34.1s
+Ran 111 tests in 17.9s
 OK
 ```
 
@@ -112,8 +112,26 @@ OK
 
 ## 5. التفعيل
 
-- Migration: `database.py` يطبّق الجدول تلقائيًا، أو يدويًا:
+- Migration: `database.py` يطبّق الجداول تلقائيًا، أو يدويًا:
   `psql "$DATABASE_URL" -f migrations/003_relationship.sql`
+  و`psql "$DATABASE_URL" -f migrations/004_lifestyle_catalogs.sql`.
 - المتغيرات الجديدة في `.env.example` كلها اختيارية.
-- لا مكتبات إجبارية جديدة؛ `arabic-reshaper` و`python-bidi` اختياريتان
-  لتشكيل العربي على الصورة.
+- `arabic-reshaper` و`python-bidi` مطلوبتان لتشكيل العربي على البطاقة عند غياب Raqm.
+
+## 6. Lifestyle & Mood (تحديث)
+
+- `lifestyle_catalog.py`: 100 لعبة (60 قصصية و40 تنافسية)، 100 فيلم، 200 مسلسل، بلا تكرار.
+- `LifestyleManager` يستخدم المكتبات، مع إبقاء `LIFESTYLE_WEIGHTS` كما هي تمامًا.
+  الأفلام والمسلسلات تتشارك وزن المشاهدة الحالي (0.20) ونفس حد 2/24 ساعة.
+- `lifestyle_history`: سجل موحّد يمنع تكرار العنوان بعد إعادة التشغيل.
+- `lifestyle_state`: يحفظ النشاط الحالي والسابق والموعد التالي ويُستعاد بعد إعادة التشغيل.
+- فترة اليوم (صباح/ظهر/مساء/ليل/آخر الليل) تؤثر في أنشطة الراحة فقط،
+  وليس في نسب اللعب أو المشاهدة.
+- Presence من الحالة الحقيقية: Playing / Watching / Relaxing / Sleeping / Sick.
+- `/zaboor_mood`: ثلاث حالات فقط: Now Playing، Now Watching، أو الحالة المزاجية.
+
+### ما تبقّى من الطلب الكبير
+
+- حقول البطاقة الإضافية: Progress Bar، Last Seen، Conversations،
+  Introductions، وترقيم الاهتمامات.
+- ثلاث صور تجريبية للبطاقة (بيانات كثيرة/قليلة/بدون اهتمامات).
