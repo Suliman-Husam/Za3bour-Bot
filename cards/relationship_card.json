@@ -1,24 +1,154 @@
 {
   "template": "cards/relationship_template.png",
-  "avatar": {"box": [0.371, 0.252, 0.625, 0.443], "shape": "circle"},
+  "avatar": {
+    "box": [
+      0.3588,
+      0.25,
+      0.6412,
+      0.4601
+    ],
+    "shape": "circle"
+  },
   "bars": {
     "relationship_progress": {
-      "box": [0.141, 0.704, 0.859, 0.721],
-      "track_color": "#2B3C4E",
+      "box": [
+        0.141,
+        0.704,
+        0.859,
+        0.721
+      ],
+      "track_color": null,
       "fill_color": "#8FC3E0",
       "fill_color_end": "#EAF9FF"
     }
   },
   "fields": {
-    "username":      {"box": [0.160, 0.520, 0.840, 0.562], "size": 38, "min_size": 14, "color": "#FCFEFE", "align": "center", "max_lines": 1, "weight": "bold", "stroke_width": 1},
-    "nickname":      {"box": [0.160, 0.563, 0.840, 0.600], "size": 32, "min_size": 12, "color": "#D9ECF7", "align": "center", "max_lines": 1, "stroke_width": 1},
-    "level":         {"box": [0.080, 0.658, 0.920, 0.702], "size": 38, "min_size": 14, "color": "#FBFEFE", "align": "center", "max_lines": 1, "weight": "bold", "stroke_width": 1},
-    "progress_text": {"box": [0.200, 0.730, 0.800, 0.760], "size": 22, "min_size": 10, "color": "#C8DAE8", "align": "center", "max_lines": 1},
-    "stat1_label":   {"box": [0.126, 0.862, 0.336, 0.888], "size": 19, "min_size": 8, "color": "#FBFEFE", "align": "center", "max_lines": 1, "weight": "bold"},
-    "stat1_value":   {"box": [0.126, 0.888, 0.336, 0.914], "size": 20, "min_size": 8, "color": "#D3E5F2", "align": "center", "max_lines": 1},
-    "stat2_label":   {"box": [0.394, 0.862, 0.604, 0.888], "size": 19, "min_size": 8, "color": "#FBFEFE", "align": "center", "max_lines": 1, "weight": "bold"},
-    "stat2_value":   {"box": [0.394, 0.888, 0.604, 0.914], "size": 20, "min_size": 8, "color": "#D3E5F2", "align": "center", "max_lines": 1},
-    "stat3_label":   {"box": [0.662, 0.862, 0.872, 0.888], "size": 19, "min_size": 8, "color": "#FBFEFE", "align": "center", "max_lines": 1, "weight": "bold"},
-    "stat3_value":   {"box": [0.662, 0.888, 0.872, 0.914], "size": 20, "min_size": 8, "color": "#D3E5F2", "align": "center", "max_lines": 1}
+    "username": {
+      "box": [
+        0.16,
+        0.535,
+        0.84,
+        0.58
+      ],
+      "size": 40,
+      "min_size": 14,
+      "color": "#FCFEFE",
+      "align": "center",
+      "max_lines": 1,
+      "weight": "bold",
+      "stroke_width": 1
+    },
+    "level": {
+      "box": [
+        0.08,
+        0.658,
+        0.92,
+        0.702
+      ],
+      "size": 38,
+      "min_size": 14,
+      "color": "#FBFEFE",
+      "align": "center",
+      "max_lines": 1,
+      "weight": "bold",
+      "stroke_width": 1
+    },
+    "progress_text": {
+      "box": [
+        0.2,
+        0.73,
+        0.8,
+        0.76
+      ],
+      "size": 22,
+      "min_size": 10,
+      "color": "#C8DAE8",
+      "align": "center",
+      "max_lines": 1
+    },
+    "stat1_label": {
+      "box": [
+        0.126,
+        0.86,
+        0.336,
+        0.888
+      ],
+      "size": 20,
+      "min_size": 8,
+      "color": "#FBFEFE",
+      "align": "center",
+      "max_lines": 1,
+      "weight": "bold"
+    },
+    "stat1_value": {
+      "box": [
+        0.126,
+        0.888,
+        0.336,
+        0.916
+      ],
+      "size": 22,
+      "min_size": 8,
+      "color": "#D3E5F2",
+      "align": "center",
+      "max_lines": 1,
+      "weight": "bold"
+    },
+    "stat2_label": {
+      "box": [
+        0.394,
+        0.86,
+        0.604,
+        0.888
+      ],
+      "size": 20,
+      "min_size": 8,
+      "color": "#FBFEFE",
+      "align": "center",
+      "max_lines": 1,
+      "weight": "bold"
+    },
+    "stat2_value": {
+      "box": [
+        0.394,
+        0.888,
+        0.604,
+        0.916
+      ],
+      "size": 22,
+      "min_size": 8,
+      "color": "#D3E5F2",
+      "align": "center",
+      "max_lines": 1,
+      "weight": "bold"
+    },
+    "stat3_label": {
+      "box": [
+        0.662,
+        0.86,
+        0.872,
+        0.888
+      ],
+      "size": 20,
+      "min_size": 8,
+      "color": "#FBFEFE",
+      "align": "center",
+      "max_lines": 1,
+      "weight": "bold"
+    },
+    "stat3_value": {
+      "box": [
+        0.662,
+        0.888,
+        0.872,
+        0.916
+      ],
+      "size": 22,
+      "min_size": 8,
+      "color": "#D3E5F2",
+      "align": "center",
+      "max_lines": 1,
+      "weight": "bold"
+    }
   }
 }

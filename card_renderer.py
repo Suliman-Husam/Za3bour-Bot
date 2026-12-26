@@ -442,6 +442,16 @@ class CardRenderer:
                 draw.rounded_rectangle(
                     (x0, y0, x1, y1), radius=radius, fill=hex_to_rgb(bar.track_color)
                 )
+            else:
+                # Fill-only mode: erase any pre-drawn track/prefill in the
+                # template by restoring the panel pixels just above the bar,
+                # then draw only the filled portion below.
+                offset = (y1 - y0) + 6
+                src_y0 = max(0, y0 - offset)
+                src_y1 = y0 - 6
+                if src_y1 > src_y0:
+                    strip = canvas.crop((x0, src_y0, x1, src_y1))
+                    canvas.paste(strip, (x0, y1 - strip.height))
             filled = int((x1 - x0) * ratio)
             if filled > 0:
                 fill_width = max(filled, min(radius * 2, x1 - x0))
