@@ -954,7 +954,9 @@ class RelationshipCardTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(data["stat1_value"])
         self.assertNotIn("level", data)
         self.assertIn("%", data["progress_text"])
-        self.assertTrue(any(ch in data["progress_text"] for ch in "اأإآ"))
+        self.assertTrue(
+            any("\u0600" <= ch <= "\u06ff" for ch in data["progress_text"])
+        )
 
     async def test_relationship_command_is_self_only_and_renders(self):
         db = FakeDB()
