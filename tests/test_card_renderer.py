@@ -135,6 +135,26 @@ class CardRendererTests(unittest.TestCase):
         self.assertEqual(empty.getpixel((400, int(450 * 0.65))), (16, 16, 16))
         self.assertEqual(full.getpixel((400, int(450 * 0.65))), (255, 0, 0))
 
+    def test_fill_only_bar_leaves_no_track_or_prefill(self):
+        layout = cr.CardLayout.from_dict({
+            "template": str(self.template),
+            "bars": {
+                "relationship_progress": {
+                    "box": [0.1, 0.6, 0.9, 0.7],
+                    "track_color": None,
+                    "fill_color": "#FF0000",
+                    "fill_color_end": "#FF0000",
+                }
+            },
+            "fields": {},
+        })
+        renderer = cr.CardRenderer(layout, self.base)
+        rendered = Image.open(io.BytesIO(renderer.render({"relationship_progress": 0.25})))
+        # Beyond the fill tip the panel background (40,20,25) must show.
+        self.assertEqual(rendered.getpixel((600, int(450 * 0.65))), (40, 20, 25))
+        # Inside the fill the red gradient is drawn.
+        self.assertEqual(rendered.getpixel((150, int(450 * 0.65))), (255, 0, 0))
+
 
 if __name__ == "__main__":
     unittest.main()

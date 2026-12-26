@@ -443,21 +443,34 @@ class CardRenderer:
                     (x0, y0, x1, y1), radius=radius, fill=hex_to_rgb(bar.track_color)
                 )
             else:
-                # Fill-only mode: erase any pre-drawn track/prefill in the
-                # template by restoring the panel pixels just above the bar,
-                # then draw only the filled portion below. The strip comes
-                # from the clean template, never from the drawn canvas, so
-                # no text can be duplicated into the bar area. The restored
-                # band is slightly taller than the bar so the template's
-                # thin track outline is erased above and below as well.
+                # Fill-only mode: erase the template's pre-drawn track/prefill
+                # by interpolating the panel gradient between the rows just
+                # above and below the bar. The empty remainder then looks
+                # exactly like the untouched panel (transparent), with no
+                # rectangle, seam or outline left behind. The source is the
+                # clean template, never the drawn canvas.
                 ry0, ry1 = y0 - 4, y1 + 8
                 rx0, rx1 = max(0, x0 - 6), min(width, x1 + 6)
-                src_y1 = ry0 - 6
-                src_y0 = max(0, src_y1 - (ry1 - ry0))
                 clean = self._template()
-                if clean is not None and src_y1 > src_y0:
-                    strip = clean.crop((rx0, src_y0, rx1, src_y1)).convert(canvas.mode)
-                    canvas.paste(strip, (rx0, ry1 - strip.height))
+                if clean is not None:
+                    clean_rgb = clean.convert("RGBA")
+                    top_y = max(0, ry0 - 1)
+                    bot_y = min(height - 1, ry1 + 1)
+                    span = max(1, bot_y - top_y)
+                    patch = Image.new("RGBA", (rx1 - rx0, ry1 - ry0))
+                    patch_px = patch.load()
+                    for px_x in range(rx0, rx1):
+                        top_c = clean_rgb.getpixel((px_x, top_y))
+                        bot_c = clean_rgb.getpixel((px_x, bot_y))
+                        for py_y in range(ry0, ry1):
+                            t = (py_y - top_y) / span
+                            patch_px[px_x - rx0, py_y - ry0] = (
+                                int(top_c[0] + (bot_c[0] - top_c[0]) * t),
+                                int(top_c[1] + (bot_c[1] - top_c[1]) * t),
+                                int(top_c[2] + (bot_c[2] - top_c[2]) * t),
+                                255,
+                            )
+                    canvas.paste(patch, (rx0, ry0))
             filled = int((x1 - x0) * ratio)
             if filled > 0:
                 fill_width = max(filled, min(radius * 2, x1 - x0))

@@ -5018,8 +5018,8 @@ class ZaboorBot(commands.Bot):
             conversations_count = len(episodes) if is_self else len(shared)
         messages_count = introductions_total if is_self else conversations_count
         level_names_ar = {
-            0: "وافد جديد", 1: "معارف", 2: "أليف", 3: "صديق",
-            4: "صديق مقرب", 5: "أفضل صديق",
+            0: "ضيف جديد", 1: "معارف", 2: "رفيق لعب", 3: "عشيري",
+            4: "رفيق الدرب", 5: "توأم زعبور",
         }
         level_ar = level_names_ar.get(level_info["index"], level_info["name"])
         data: Dict[str, object] = {
