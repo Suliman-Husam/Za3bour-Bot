@@ -5017,16 +5017,22 @@ class ZaboorBot(commands.Bot):
             logger.error(f"[CARD] conversation count failed: {type(e).__name__}")
             conversations_count = len(episodes) if is_self else len(shared)
         messages_count = introductions_total if is_self else conversations_count
+        level_names_ar = {
+            0: "وافد جديد", 1: "معارف", 2: "أليف", 3: "صديق",
+            4: "صديق مقرب", 5: "أفضل صديق",
+        }
+        level_ar = level_names_ar.get(level_info["index"], level_info["name"])
         data: Dict[str, object] = {
             "username": safe_username or card_name,
-            "level": level_info["name"],
             "relationship_progress": float(level_info["progress"]),
-            "progress_text": f"{int(round(level_info['progress'] * 100))}%",
-            "stat1_label": "LAST INTERACTION",
+            "progress_text": (
+                f"{level_ar} · {int(round(level_info['progress'] * 100))}%"
+            ),
+            "stat1_label": "آخر تفاعل",
             "stat1_value": last_seen,
-            "stat2_label": "CONVERSATIONS",
+            "stat2_label": "المحادثات",
             "stat2_value": str(conversations_count),
-            "stat3_label": "MESSAGES",
+            "stat3_label": "الرسائل",
             "stat3_value": str(messages_count),
         }
 

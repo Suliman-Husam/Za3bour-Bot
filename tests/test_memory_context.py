@@ -122,12 +122,12 @@ class RelationshipCoreTests(unittest.TestCase):
 
     def test_relative_time(self):
         now = datetime.now(timezone.utc)
-        self.assertEqual(rc.relative_time(now, now), "just now")
-        self.assertEqual(rc.relative_time(now - timedelta(minutes=5), now), "5m ago")
-        self.assertEqual(rc.relative_time(now - timedelta(hours=2), now), "2h ago")
-        self.assertEqual(rc.relative_time(now - timedelta(days=1), now), "yesterday")
-        self.assertEqual(rc.relative_time(now - timedelta(days=3), now), "3d ago")
-        self.assertEqual(rc.relative_time(None, now), "unknown")
+        self.assertEqual(rc.relative_time(now, now), "الآن")
+        self.assertEqual(rc.relative_time(now - timedelta(minutes=5), now), "قبل 5 دقيقة")
+        self.assertEqual(rc.relative_time(now - timedelta(hours=2), now), "قبل 2 ساعة")
+        self.assertEqual(rc.relative_time(now - timedelta(days=1), now), "أمس")
+        self.assertEqual(rc.relative_time(now - timedelta(days=3), now), "قبل 3 أيام")
+        self.assertEqual(rc.relative_time(None, now), "غير معروف")
 
 
 if __name__ == "__main__":

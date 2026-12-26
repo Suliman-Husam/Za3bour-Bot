@@ -950,9 +950,11 @@ class RelationshipCardTests(unittest.IsolatedAsyncioTestCase):
         counts = {field.name: field.value for field in embed.fields}
         self.assertEqual(counts.get("الحقائق"), "1")
         self.assertEqual(counts.get("المواقف"), "1")
-        self.assertEqual(data["stat1_label"], "LAST INTERACTION")
+        self.assertEqual(data["stat1_label"], "آخر تفاعل")
         self.assertTrue(data["stat1_value"])
-        self.assertTrue(data["level"])
+        self.assertNotIn("level", data)
+        self.assertIn("%", data["progress_text"])
+        self.assertTrue(any(ch in data["progress_text"] for ch in "اأإآ"))
 
     async def test_relationship_command_is_self_only_and_renders(self):
         db = FakeDB()

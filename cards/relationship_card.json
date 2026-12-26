@@ -38,29 +38,14 @@
       "weight": "bold",
       "stroke_width": 1
     },
-    "level": {
-      "box": [
-        0.08,
-        0.658,
-        0.92,
-        0.702
-      ],
-      "size": 38,
-      "min_size": 14,
-      "color": "#FBFEFE",
-      "align": "center",
-      "max_lines": 1,
-      "weight": "bold",
-      "stroke_width": 1
-    },
     "progress_text": {
       "box": [
-        0.2,
+        0.1,
         0.73,
-        0.8,
-        0.76
+        0.9,
+        0.759
       ],
-      "size": 22,
+      "size": 24,
       "min_size": 10,
       "color": "#C8DAE8",
       "align": "center",
