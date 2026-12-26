@@ -1,0 +1,109 @@
+عند ارسال طلب المقايضة للشخص مستلم طلب المقايضة بالخاص، عندما يقرر ويضغط لازم تتم ارسالة رسالة عادية تبقى بالشات وليس رسالة خاصة
+
+ورسالة 🤝 طلب تداول جديد
+يجب ان تبقى بالخاص موجودة لا يجب حذفها
+____
+موضوع إضافة أوامر بيع وشراء الايتمين لا يزال لا يتم بروم ال The Smuggler
+id: 1515452369121316895
+
+Suli — 12:03 PM
+!smuggle-buy lucky arrow
+Blade X (BLZ Shop)
+APP
+ — 12:03 PM
+❌ الأيتم غير صحيح! (flashbang / shield / espresso / ticket / ghost / espresso pro / lucky arrow / time freeze / advanced shield)
+Suli — 12:04 PM
+!smuggle-buy time freeze
+Blade X (BLZ Shop)
+APP
+ — 12:04 PM
+❌ الأيتم غير صحيح! (flashbang / shield / espresso / ticket / ghost / espresso pro / lucky arrow / time freeze / advanced shield)
+Suli — 12:04 PM
+!smuggle-sell time freeze
+Blade X (BLZ Shop)
+APP
+ — 12:04 PM
+❌ الأيتم غير صحيح!
+Suli — 12:04 PM
+!smuggle-sell lucky arrow
+Blade X (BLZ Shop)
+APP
+ — 12:04 PM
+❌ الأيتم غير صحيح!
+
+يجب اضافتهم بالضبط كباقي الايتمات اللتي هي الان قابلة للبيع بنسبة 50%
+والشراء بخصم 30% داخل روم ال The Smuggler
+هذه قائمتها
+
+
+%لشراء الأيتمات بخصم 30
+Buy items with 30% off
+
+!smuggle-buy flashbang
+!smuggle-buy shield
+!smuggle-buy espresso
+!smuggle-buy ticket 
+!smuggle-buy ghost
+
+
+
+لبيع الأيتمات التي تملكها للبوت بنصف السعر
+Sell your items for the half price
+
+!smuggle-sell flashbang
+!smuggle-sell shield
+!smuggle-sell espresso
+!smuggle-sell ticket 
+!smuggle-sell ghost
+
+_____
+امر /edit-earning-rates
+يجب ان يكون يغير معايير وأرقام كسب العملات للاعضاء بشكل فعلي من :
+الرسائل النصية
+الصور
+الفيديوهات
+رياكشنات
+قضاء ساعة كاملة في قناة صوتية
+____
+إضافة امر سلاش جديد مهمته 
+____
+إضافة زر جديد في لوحة التحكم !setup-hub بفكرة جديدة ومتقنة
+
+مهمة يومية:
+قم بإضافة 20 مهمة مختلفة تركز على تفاعل الأعضاء بالسيرفر ويكون بها ترفيه بنفس الوقت وبفكر حلوة بمقابل مادي عملات blz
+
+تكون موجودة كل 24 ساعة
+
+ترسل للمستخدم على الخاص بالتفاصيل
+عربي وانجليزي
+
+البوت لازم يكون متابعه لصاحب المهمة وينتبه لتصرفاته بالسيرفر 
+اذا انجزها بنجاح
+يرسل له رسالة عالخاص
+
+المكافات:
+عملات blz تتراوح بين ال 50 الى 500 حسب كل مهمة ، صعوبتها، وكبرها 
+نسبتها 85%
+
+ايتمات:
+ticket
+ممكن حتى اكثر من واحد يعني
+x2 tickets
+x3 tickets
+نسبتها 15%
+
+الزر لازم يكون شكله نفس كل اشكال الازرار الباقية
+لونه
+
+عربي وانجليزي
+
+لازم يكون بعد زر ال bday gift
+زر المعلومات لازم يتم ازاحته مرتبة الى اليمين، زر اللغة أيضا
+فيصبح زر المهام اليومية بعد زر هدية عيد الميلاد وقبل زر اللغة
+بالمنتصف بين زر اللغة وزر هدية عيد الميلاد
+
+الايموجي يلي بداخله لازم يكون:
+<:calendardayssolid:1540310828236931123>
+___
+
+

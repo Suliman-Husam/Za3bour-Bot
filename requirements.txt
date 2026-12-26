@@ -8,6 +8,9 @@ google-genai>=1.0.0
 pgvector
 Pillow
 aiohttp>=3.9.0
+# Legacy main-branch tooling (casino / economy scripts)
+requests
+flask
 # Arabic shaping for generated cards when Pillow lacks Raqm:
 arabic-reshaper
 python-bidi
