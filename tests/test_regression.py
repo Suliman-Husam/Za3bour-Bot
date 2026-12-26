@@ -284,6 +284,21 @@ class FakeDB:
                 rows.append(dict(episode))
         return rows[:limit]
 
+    async def count_user_memory_episodes(self, guild_id, user_id):
+        return sum(
+            1 for episode in self.storage.get("episodes", {}).values()
+            if episode["guild_id"] == guild_id
+            and (episode["owner_user_id"] == user_id or user_id in episode["participants"])
+        )
+
+    async def count_shared_memory_episodes(self, guild_id, viewer_id, target_id):
+        return sum(
+            1 for episode in self.storage.get("episodes", {}).values()
+            if episode["guild_id"] == guild_id
+            and viewer_id in episode["participants"]
+            and target_id in episode["participants"]
+        )
+
     async def get_user_profile(self, guild_id, user_id):
         return self.storage.setdefault("profiles", {}).get((guild_id, user_id))
 
@@ -919,7 +934,8 @@ class RelationshipCardTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("موقف خاص بلارا", text)
         self.assertIn("موقف مشترك بينهم", text)
         self.assertIn("Horror games", text)
-        self.assertEqual(data["tab1_value"], "1")
+        self.assertEqual(data["stat2_value"], "1")
+        self.assertEqual(data["stat3_value"], "1")
 
     async def test_self_card_shows_own_memory_only(self):
         db = FakeDB()
@@ -934,8 +950,8 @@ class RelationshipCardTests(unittest.IsolatedAsyncioTestCase):
         counts = {field.name: field.value for field in embed.fields}
         self.assertEqual(counts.get("الحقائق"), "1")
         self.assertEqual(counts.get("المواقف"), "1")
-        self.assertEqual(data["tab1_label"], "INTRODUCTIONS")
-        self.assertTrue(data["tab3_value"])
+        self.assertEqual(data["stat1_label"], "LAST INTERACTION")
+        self.assertTrue(data["stat1_value"])
         self.assertTrue(data["level"])
 
     async def test_relationship_command_is_self_only_and_renders(self):
@@ -953,7 +969,7 @@ class RelationshipCardTests(unittest.IsolatedAsyncioTestCase):
             await command.callback(interaction)
         renderer.render.assert_called_once()
         args, kwargs = renderer.render.call_args
-        self.assertEqual(kwargs.get("avatar_label"), args[0].get("name"))
+        self.assertEqual(kwargs.get("avatar_label"), "Lara")
         interaction.followup.send.assert_awaited_once()
 
 

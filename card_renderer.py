@@ -344,13 +344,12 @@ class CardRenderer:
             disc = Image.new("RGBA", (size * scale, size * scale), (0, 0, 0, 0))
             painter = ImageDraw.Draw(disc)
             painter.ellipse((0, 0, size * scale - 1, size * scale - 1), fill=(40, 20, 28, 255))
-            font = self._font(int(size * 0.40), "bold")
+            font = self._font(int(size * 0.55), "bold")
             letter = str(label).strip()[:1]
-            bbox = painter.textbbox((0, 0), letter, font=font)
+            shaped_letter = self._shape(letter) or letter
             painter.text(
-                ((size * scale - (bbox[2] - bbox[0])) / 2 - bbox[0],
-                 (size * scale - (bbox[3] - bbox[1])) / 2 - bbox[1]),
-                letter, font=font, fill=(242, 217, 160, 255),
+                (size * scale / 2, size * scale / 2), shaped_letter,
+                font=font, fill=(242, 217, 160, 255), anchor="mm",
             )
             disc = disc.resize((size, size), Image.LANCZOS)
             canvas.paste(

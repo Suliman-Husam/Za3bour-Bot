@@ -546,6 +546,35 @@ class UserProfileDB:
             logger.error(f"get_shared_memory_episodes error: {type(e).__name__}")
             return []
 
+    async def count_user_memory_episodes(self, guild_id: int, user_id: int) -> int:
+        """Total episodes the member owns or took part in (for the card)."""
+        if self.pool is None: return 0
+        try:
+            async with self.pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    "SELECT COUNT(*) AS n FROM memory_episodes "
+                    "WHERE guild_id=$1 AND (owner_user_id=$2 OR $2 = ANY(participants))",
+                    guild_id, user_id,
+                )
+                return int(row["n"]) if row else 0
+        except Exception as e:
+            logger.error(f"count_user_memory_episodes error: {type(e).__name__}")
+            return 0
+
+    async def count_shared_memory_episodes(self, guild_id: int, viewer_id: int, target_id: int) -> int:
+        if self.pool is None: return 0
+        try:
+            async with self.pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    "SELECT COUNT(*) AS n FROM memory_episodes "
+                    "WHERE guild_id=$1 AND $2 = ANY(participants) AND $3 = ANY(participants)",
+                    guild_id, viewer_id, target_id,
+                )
+                return int(row["n"]) if row else 0
+        except Exception as e:
+            logger.error(f"count_shared_memory_episodes error: {type(e).__name__}")
+            return 0
+
     async def delete_memory_episode_for_user(self, guild_id: int, user_id: int, episode_id: int) -> bool:
         """Delete an owned episode, or only remove the member from a shared one."""
         if self.pool is None: return False

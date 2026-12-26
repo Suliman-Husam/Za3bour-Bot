@@ -193,7 +193,7 @@ EPISODIC_RETRIEVAL_LIMIT = max(1, int(os.getenv("EPISODIC_RETRIEVAL_LIMIT", "3")
 EPISODIC_MAX_DISTANCE = float(os.getenv("EPISODIC_MAX_DISTANCE", "0.60"))
 
 # Relationship card image (optional: text card is the fallback)
-RELATIONSHIP_CARD_TEMPLATE = os.getenv("RELATIONSHIP_CARD_TEMPLATE", "cards/relationship_card.png").strip()
+RELATIONSHIP_CARD_TEMPLATE = os.getenv("RELATIONSHIP_CARD_TEMPLATE", "cards/relationship_template.png").strip()
 RELATIONSHIP_CARD_LAYOUT = os.getenv("RELATIONSHIP_CARD_LAYOUT", "cards/relationship_card.json").strip()
 CARD_AVATAR_TIMEOUT = max(1.0, float(os.getenv("CARD_AVATAR_TIMEOUT", "5")))
 
@@ -5000,42 +5000,35 @@ class ZaboorBot(commands.Bot):
             episodes=len(episodes), days_known=days_known or 0,
         )
         last_seen = relative_time(
-            (relationship or {}).get("last_interaction_at")
+            profile.get("last_seen")
+            or (relationship or {}).get("last_interaction_at")
             or (relationship or {}).get("updated_at")
-            or profile.get("last_seen")
+        ) if is_self else relative_time(
+            (shared[0].get("event_timestamp") or shared[0].get("created_at")) if shared else None
         )
-        conversation_hint = ""
-        if episodes:
-            conversation_hint = str(episodes[0].get("summary", ""))
-        elif shared:
-            conversation_hint = str(shared[0].get("summary", ""))
-        elif profile.get("recent_topics"):
-            conversation_hint = "، ".join(str(t) for t in profile["recent_topics"][:2])
-        conversation_hint = conversation_hint.strip()[:16] or "لا محادثة محفوظة"
+        try:
+            if is_self:
+                conversations_count = await self.db.count_user_memory_episodes(guild_id, target_id)
+            else:
+                conversations_count = await self.db.count_shared_memory_episodes(
+                    guild_id, viewer_id, target_id
+                )
+        except Exception as e:
+            logger.error(f"[CARD] conversation count failed: {type(e).__name__}")
+            conversations_count = len(episodes) if is_self else len(shared)
+        messages_count = introductions_total if is_self else conversations_count
         data: Dict[str, object] = {
-            "header": "ZA3BOUR AI",
-            "name": card_name,
-            "handle": f"@{safe_username}" if safe_username else "",
-            "companion": "ZA3BOUR'S COMPANION",
-            "tab1_label": "INTRODUCTIONS" if is_self else "SHARED",
-            "tab1_value": str(introductions_total) if is_self else str(len(shared)),
-            "tab2_label": "CONVERSATIONS",
-            "tab2_value": str(len(episodes)) if is_self else str(len(shared)),
-            "tab3_label": "LAST SEEN",
-            "tab3_value": last_seen,
-            "level": (
-                f"RELATIONSHIP LEVEL · {level_info['name']} · "
-                f"{int(level_info['progress'] * 100)}%"
-            ),
+            "username": f"USERNAME — {safe_username}" if safe_username else card_name,
+            "nickname": f"NICKNAME — {card_name}",
+            "level": level_info["name"],
             "relationship_progress": float(level_info["progress"]),
-            "interests_zero": "0" if not chips else "",
-            "interest_1": f"01 · {chips[0]}" if len(chips) > 0 else "",
-            "interest_2": f"02 · {chips[1]}" if len(chips) > 1 else "",
-            "interest_3": f"03 · {chips[2]}" if len(chips) > 2 else "",
-            "last_memory_label": "LAST MEMORY",
-            "last_memory": (latest_text[:110] or "ما في ذكرى محفوظة بعد."),
-            "quote": "“Every conversation leaves a memory.”",
-            "quote_by": "— Za3bour AI",
+            "progress_text": f"{int(round(level_info['progress'] * 100))}%",
+            "stat1_label": "LAST INTERACTION",
+            "stat1_value": last_seen,
+            "stat2_label": "CONVERSATIONS",
+            "stat2_value": str(conversations_count),
+            "stat3_label": "MESSAGES",
+            "stat3_value": str(messages_count),
         }
 
         embed = discord.Embed(
@@ -6388,7 +6381,7 @@ async def setup_slash_commands(bot: ZaboorBot):
         renderer = bot._get_card_renderer()
         if renderer is not None:
             avatar_bytes = await bot._fetch_avatar_bytes(interaction.user)
-            image_bytes = renderer.render(data, avatar_bytes, avatar_label=data.get("name", ""))
+            image_bytes = renderer.render(data, avatar_bytes, avatar_label=interaction.user.display_name)
         if image_bytes:
             await interaction.followup.send(
                 file=discord.File(io.BytesIO(image_bytes), filename="relationship.png"),

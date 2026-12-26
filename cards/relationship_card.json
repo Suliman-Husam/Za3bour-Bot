@@ -1,33 +1,24 @@
 {
-  "template": "cards/relationship_card.png",
-  "avatar": {"box": [0.5637, 0.1302, 0.8090, 0.3116], "shape": "circle"},
+  "template": "cards/relationship_template.png",
+  "avatar": {"box": [0.371, 0.252, 0.625, 0.443], "shape": "circle"},
   "bars": {
     "relationship_progress": {
-      "box": [0.3600, 0.6620, 0.8750, 0.6980],
-      "track_color": null,
-      "fill_color": "#B23A3A",
-      "fill_color_end": "#F0B45A"
+      "box": [0.141, 0.704, 0.859, 0.721],
+      "track_color": "#2B3C4E",
+      "fill_color": "#8FC3E0",
+      "fill_color_end": "#EAF9FF"
     }
   },
   "fields": {
-    "header":         {"box": [0.300, 0.030, 0.700, 0.075], "size": 30, "min_size": 12, "color": "#F8DEB7", "align": "center", "max_lines": 1, "weight": "bold", "stroke_width": 2},
-    "name":           {"box": [0.500, 0.322, 0.900, 0.375], "size": 30, "min_size": 13, "color": "#F3D4B7", "align": "right",  "max_lines": 1, "weight": "bold", "stroke_width": 2},
-    "handle":         {"box": [0.520, 0.376, 0.880, 0.403], "size": 17, "min_size": 8,  "color": "#FDF9EA", "align": "right",  "max_lines": 1, "stroke_width": 2},
-    "companion":      {"box": [0.545, 0.418, 0.850, 0.442], "size": 14, "min_size": 7,  "color": "#F4D3BC", "align": "center", "max_lines": 1},
-    "tab1_label":     {"box": [0.055, 0.505, 0.325, 0.518], "size": 12, "min_size": 6,  "color": "#D7C3B3", "align": "center", "max_lines": 1, "weight": "bold", "stroke_width": 1},
-    "tab1_value":     {"box": [0.055, 0.519, 0.325, 0.540], "size": 16, "min_size": 8,  "color": "#FDFBF3", "align": "center", "max_lines": 1, "stroke_width": 1},
-    "tab2_label":     {"box": [0.355, 0.505, 0.620, 0.518], "size": 12, "min_size": 6,  "color": "#D7C3B3", "align": "center", "max_lines": 1, "weight": "bold", "stroke_width": 1},
-    "tab2_value":     {"box": [0.355, 0.519, 0.620, 0.540], "size": 16, "min_size": 8,  "color": "#FDFBF3", "align": "center", "max_lines": 1, "stroke_width": 1},
-    "tab3_label":     {"box": [0.665, 0.505, 0.945, 0.518], "size": 12, "min_size": 6,  "color": "#D7C3B3", "align": "center", "max_lines": 1, "weight": "bold", "stroke_width": 1},
-    "tab3_value":     {"box": [0.665, 0.519, 0.945, 0.540], "size": 16, "min_size": 8,  "color": "#FDFBF3", "align": "center", "max_lines": 1, "stroke_width": 1},
-    "level":          {"box": [0.300, 0.612, 0.860, 0.650], "size": 22, "min_size": 10, "color": "#E8D3B4", "align": "right",  "max_lines": 1, "weight": "bold"},
-    "interests_zero": {"box": [0.300, 0.768, 0.700, 0.792], "size": 22, "min_size": 10, "color": "#C5AA9B", "align": "center", "max_lines": 1, "weight": "bold"},
-    "interest_1":     {"box": [0.140, 0.768, 0.320, 0.792], "size": 16, "min_size": 8,  "color": "#C5AA9B", "align": "center", "max_lines": 1},
-    "interest_2":     {"box": [0.420, 0.768, 0.610, 0.792], "size": 16, "min_size": 8,  "color": "#C5AA9B", "align": "center", "max_lines": 1},
-    "interest_3":     {"box": [0.710, 0.768, 0.880, 0.792], "size": 16, "min_size": 8,  "color": "#C5AA9B", "align": "center", "max_lines": 1},
-    "last_memory_label": {"box": [0.340, 0.822, 0.880, 0.840], "size": 15, "min_size": 8, "color": "#F9E3C3", "align": "right",  "max_lines": 1, "weight": "bold"},
-    "last_memory":    {"box": [0.340, 0.842, 0.880, 0.890], "size": 15, "min_size": 9,  "color": "#F9E3C3", "align": "right",  "max_lines": 3},
-    "quote":          {"box": [0.100, 0.902, 0.900, 0.927], "size": 17, "min_size": 8,  "color": "#FAF2E2", "align": "center", "max_lines": 1},
-    "quote_by":       {"box": [0.100, 0.927, 0.900, 0.948], "size": 14, "min_size": 7,  "color": "#FCDFB7", "align": "center", "max_lines": 1}
+    "username":      {"box": [0.160, 0.520, 0.840, 0.562], "size": 38, "min_size": 14, "color": "#FCFEFE", "align": "center", "max_lines": 1, "weight": "bold", "stroke_width": 1},
+    "nickname":      {"box": [0.160, 0.563, 0.840, 0.600], "size": 32, "min_size": 12, "color": "#D9ECF7", "align": "center", "max_lines": 1, "stroke_width": 1},
+    "level":         {"box": [0.080, 0.658, 0.920, 0.702], "size": 38, "min_size": 14, "color": "#FBFEFE", "align": "center", "max_lines": 1, "weight": "bold", "stroke_width": 1},
+    "progress_text": {"box": [0.200, 0.730, 0.800, 0.760], "size": 22, "min_size": 10, "color": "#C8DAE8", "align": "center", "max_lines": 1},
+    "stat1_label":   {"box": [0.126, 0.862, 0.336, 0.888], "size": 19, "min_size": 8, "color": "#FBFEFE", "align": "center", "max_lines": 1, "weight": "bold"},
+    "stat1_value":   {"box": [0.126, 0.888, 0.336, 0.914], "size": 20, "min_size": 8, "color": "#D3E5F2", "align": "center", "max_lines": 1},
+    "stat2_label":   {"box": [0.394, 0.862, 0.604, 0.888], "size": 19, "min_size": 8, "color": "#FBFEFE", "align": "center", "max_lines": 1, "weight": "bold"},
+    "stat2_value":   {"box": [0.394, 0.888, 0.604, 0.914], "size": 20, "min_size": 8, "color": "#D3E5F2", "align": "center", "max_lines": 1},
+    "stat3_label":   {"box": [0.662, 0.862, 0.872, 0.888], "size": 19, "min_size": 8, "color": "#FBFEFE", "align": "center", "max_lines": 1, "weight": "bold"},
+    "stat3_value":   {"box": [0.662, 0.888, 0.872, 0.914], "size": 20, "min_size": 8, "color": "#D3E5F2", "align": "center", "max_lines": 1}
   }
 }
