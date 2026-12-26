@@ -5018,8 +5018,7 @@ class ZaboorBot(commands.Bot):
             conversations_count = len(episodes) if is_self else len(shared)
         messages_count = introductions_total if is_self else conversations_count
         data: Dict[str, object] = {
-            "username": f"USERNAME — {safe_username}" if safe_username else card_name,
-            "nickname": f"NICKNAME — {card_name}",
+            "username": safe_username or card_name,
             "level": level_info["name"],
             "relationship_progress": float(level_info["progress"]),
             "progress_text": f"{int(round(level_info['progress'] * 100))}%",
