@@ -445,13 +445,19 @@ class CardRenderer:
             else:
                 # Fill-only mode: erase any pre-drawn track/prefill in the
                 # template by restoring the panel pixels just above the bar,
-                # then draw only the filled portion below.
-                offset = (y1 - y0) + 6
-                src_y0 = max(0, y0 - offset)
-                src_y1 = y0 - 6
-                if src_y1 > src_y0:
-                    strip = canvas.crop((x0, src_y0, x1, src_y1))
-                    canvas.paste(strip, (x0, y1 - strip.height))
+                # then draw only the filled portion below. The strip comes
+                # from the clean template, never from the drawn canvas, so
+                # no text can be duplicated into the bar area. The restored
+                # band is slightly taller than the bar so the template's
+                # thin track outline is erased above and below as well.
+                ry0, ry1 = y0 - 4, y1 + 8
+                rx0, rx1 = max(0, x0 - 6), min(width, x1 + 6)
+                src_y1 = ry0 - 6
+                src_y0 = max(0, src_y1 - (ry1 - ry0))
+                clean = self._template()
+                if clean is not None and src_y1 > src_y0:
+                    strip = clean.crop((rx0, src_y0, rx1, src_y1)).convert(canvas.mode)
+                    canvas.paste(strip, (rx0, ry1 - strip.height))
             filled = int((x1 - x0) * ratio)
             if filled > 0:
                 fill_width = max(filled, min(radius * 2, x1 - x0))

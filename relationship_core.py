@@ -172,14 +172,15 @@ def relative_time(value, now: Optional[datetime] = None) -> str:
     """Last actual interaction, never Discord online status."""
     stamp = _as_datetime(value)
     if stamp is None:
-        return "unknown"
+        return "غير معروف"
     current = now or datetime.now(timezone.utc)
     seconds = max(0.0, (current - stamp).total_seconds())
     if seconds < 60:
-        return "just now"
+        return "الآن"
     if seconds < 3600:
-        return f"{int(seconds // 60)}m ago"
+        return f"قبل {int(seconds // 60)} دقيقة"
     if seconds < 86400:
-        return f"{int(seconds // 3600)}h ago"
+        hours = int(seconds // 3600)
+        return "قبل ساعة" if hours == 1 else f"قبل {hours} ساعة"
     days = int(seconds // 86400)
-    return "yesterday" if days == 1 else f"{days}d ago"
+    return "أمس" if days == 1 else f"قبل {days} أيام"
