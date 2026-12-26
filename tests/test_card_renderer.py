@@ -115,6 +115,26 @@ class CardRendererTests(unittest.TestCase):
         self.assertEqual(cr.sanitize_card_text("<@123> مرحبا"), "مرحبا")
         self.assertEqual(cr.sanitize_card_text("CS2 • GTA 6"), "CS2 • GTA 6")
 
+    def test_progress_bar_fill_respects_ratio(self):
+        layout = cr.CardLayout.from_dict({
+            "template": str(self.template),
+            "bars": {
+                "relationship_progress": {
+                    "box": [0.1, 0.6, 0.9, 0.7],
+                    "track_color": "#101010",
+                    "fill_color": "#FF0000",
+                    "fill_color_end": "#FF0000",
+                }
+            },
+            "fields": {},
+        })
+        renderer = cr.CardRenderer(layout, self.base)
+        empty = Image.open(io.BytesIO(renderer.render({"relationship_progress": 0.0})))
+        full = Image.open(io.BytesIO(renderer.render({"relationship_progress": 1.0})))
+        # Middle of the track (y=0.65): dark when empty, red when full.
+        self.assertEqual(empty.getpixel((400, int(450 * 0.65))), (16, 16, 16))
+        self.assertEqual(full.getpixel((400, int(450 * 0.65))), (255, 0, 0))
+
 
 if __name__ == "__main__":
     unittest.main()
